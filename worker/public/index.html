@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>办公室通知</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="toolbar-inner">
+      <div class="brand">
+        <img src="/icon.svg" alt="" width="32" height="32">
+        <span>办公室通知</span>
+      </div>
+      <div id="account" class="account" hidden>
+        <nav id="admin-nav" aria-label="工作区" hidden>
+          <button id="to-send" class="nav-button" type="button">发送通知</button>
+          <button id="to-admin" class="nav-button" type="button">教师管理</button>
+        </nav>
+        <span id="account-name"></span>
+        <button id="to-password" class="secondary compact" type="button">修改密码</button>
+        <button id="logout" class="secondary compact" type="button">退出</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <p id="loading" class="card loading" role="status">正在连接…</p>
+    <noscript><p class="card loading">请启用 JavaScript 后重新打开此页面。</p></noscript>
+
+    <section id="login-panel" class="card login-card" aria-labelledby="login-heading" hidden>
+      <h1 id="login-heading">登录办公室通知</h1>
+      <form id="login-form" class="form" method="post" action="/api/login">
+        <div class="field">
+          <label for="username">账号</label>
+          <input id="username" name="username" type="text" autocomplete="username"
+            autocapitalize="none" spellcheck="false" maxlength="32" required>
+        </div>
+        <div class="field">
+          <label for="password">密码</label>
+          <input id="password" name="password" type="password" autocomplete="current-password"
+            maxlength="256" required>
+        </div>
+        <label class="choice"><input id="remember" type="checkbox">记住教师登录 30 天</label>
+        <p id="login-status" class="status" role="status" aria-atomic="true"></p>
+        <button id="login-button" class="primary" type="submit">登录</button>
+      </form>
+    </section>
+
+    <section id="send-panel" class="card send-card" aria-labelledby="send-heading" hidden>
+      <h1 id="send-heading">发送通知</h1>
+      <p class="description">通知会显示在教室电脑的屏幕上。</p>
+      <form id="send-form" class="form" method="post" action="/api/messages">
+        <div class="field">
+          <div class="label-row">
+            <label for="message">通知内容</label>
+            <span id="count" class="count">0 / 500</span>
+          </div>
+          <textarea id="message" name="message" rows="7" aria-describedby="count"
+            placeholder="输入要在教室屏幕上显示的文字…" required></textarea>
+        </div>
+        <div class="actions">
+          <p id="send-status" class="status" role="status" aria-atomic="true"></p>
+          <button id="send-button" class="primary" type="submit" disabled>发送通知</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="password-panel" class="card login-card" aria-labelledby="password-heading" hidden>
+      <h1 id="password-heading">修改密码</h1>
+      <p class="description">保存新密码后，所有已登录的设备都需重新登录。</p>
+      <form id="password-form" class="form" method="post" action="/api/password">
+        <input id="password-username" name="username" type="hidden" autocomplete="username">
+        <div class="field">
+          <label for="current-password">当前密码</label>
+          <input id="current-password" name="currentPassword" type="password"
+            autocomplete="current-password" maxlength="256" required>
+        </div>
+        <div class="field">
+          <label for="new-password">新密码</label>
+          <input id="new-password" name="newPassword" type="password" autocomplete="new-password"
+            maxlength="256" aria-describedby="password-hint" required>
+          <p id="password-hint" class="field-hint">8 至 128 个字符。</p>
+        </div>
+        <div class="field">
+          <label for="confirm-password">确认新密码</label>
+          <input id="confirm-password" type="password" autocomplete="new-password"
+            maxlength="256" required>
+        </div>
+        <p id="password-status" class="status" role="status" aria-atomic="true"></p>
+        <div class="editor-actions">
+          <button id="cancel-password" class="secondary" type="button">返回</button>
+          <button id="save-password" class="primary" type="submit">保存密码</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="admin-panel" class="card admin-card" aria-labelledby="admin-heading" hidden>
+      <div class="admin-heading">
+        <div>
+          <h1 id="admin-heading" tabindex="-1">教师管理</h1>
+          <p class="description">管理教师的登录账号和发送权限。</p>
+        </div>
+        <button id="add-teacher" class="primary" type="button">添加教师</button>
+      </div>
+      <p id="admin-status" class="status" role="status" aria-atomic="true"></p>
+
+      <form id="teacher-editor" class="teacher-editor" method="post" action="/api/admin/teachers" hidden>
+        <h2 id="editor-heading">添加教师</h2>
+        <div class="teacher-fields">
+          <div class="field">
+            <label for="teacher-login">登录账号</label>
+            <input id="teacher-login" type="text" autocomplete="off" autocapitalize="none"
+              spellcheck="false" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{2,31}" maxlength="32"
+              title="3 至 32 个字母、数字、点、下划线或短横线" required>
+          </div>
+          <div class="field">
+            <label for="teacher-name">显示姓名</label>
+            <input id="teacher-name" type="text" autocomplete="off" maxlength="80" required>
+          </div>
+        </div>
+        <div class="field">
+          <label id="teacher-password-label" for="teacher-password">初始密码</label>
+          <input id="teacher-password" type="password" autocomplete="new-password"
+            maxlength="256" aria-describedby="teacher-password-hint">
+          <p id="teacher-password-hint" class="field-hint">8 至 128 个字符，留空生成随机密码。</p>
+        </div>
+        <label class="choice"><input id="teacher-active" type="checkbox" checked>允许教师登录</label>
+        <label class="choice" id="reset-choice" hidden>
+          <input id="teacher-reset" type="checkbox">改用随机密码并退出旧会话
+        </label>
+        <div class="editor-actions">
+          <button id="cancel-edit" class="secondary" type="button">取消</button>
+          <button id="save-teacher" class="primary" type="submit">保存</button>
+        </div>
+      </form>
+
+      <section id="issued-password" class="issued-password" aria-labelledby="issued-heading" hidden>
+        <h2 id="issued-heading">教师登录凭据</h2>
+        <p class="description">密码仅在此次操作后显示，请单独发给老师。</p>
+        <p id="issued-username" class="issued-username"></p>
+        <code id="issued-value"></code>
+        <div class="editor-actions">
+          <button id="hide-password" class="secondary" type="button">收起</button>
+          <button id="copy-password" class="primary" type="button">复制凭据</button>
+        </div>
+      </section>
+
+      <ul id="teacher-list" class="teacher-list" aria-label="教师账号"></ul>
+    </section>
+  </main>
+</body>
+</html>

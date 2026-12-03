@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+__pycache__/
+.dev.vars*
+.env*
+/classroom/config.json
+/classroom/config.json.tmp
+/dist/
+/worker/wrangler.jsonc
+/worker/teacher-*.sql

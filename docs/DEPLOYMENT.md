@@ -1,0 +1,133 @@
+# 部署与运维
+
+[返回项目主页](../README.md)
+
+老师在浏览器登录并提交文字通知。Windows 教室端通过 HTTPS 接收，通知默认从主屏右上角弹出并置顶显示。关闭当前通知后，接收端会继续显示下一条。
+
+## 项目文件
+
+| 路径 | 用途 |
+| --- | --- |
+| worker | 教师网页、Cloudflare Worker、D1 迁移和账号管理工具 |
+| classroom | Windows Python 接收端、双击启动脚本和配置样例 |
+| GitHub Releases | Windows x64 单文件教室端 |
+
+## 部署到 Cloudflare
+
+以下命令使用 PowerShell。部署电脑需要 Node.js 22.12 或更新版本、npm、Python 3.11 或更新版本，以及有权管理 Workers 和 D1 的 Cloudflare 账号。
+
+在项目的 worker 目录运行下列命令。
+
+```powershell
+npm ci
+npx wrangler login
+npx wrangler d1 create office-to-class
+```
+
+首次部署时，把 wrangler.example.jsonc 复制为 wrangler.jsonc，再将创建命令返回的数据库 ID 填入 database_id。若使用不同的数据库名称，也更新配置中的 database_name 和以下命令中的数据库名称。
+
+```powershell
+npx wrangler d1 migrations apply office-to-class --remote
+```
+
+为设备生成令牌和独立的密码保护密钥。以下命令通过临时文件把两项密钥交给 Wrangler，部署结束后删除临时文件。
+
+```powershell
+$receiverToken = python .\tools\manage_teacher.py receiver-token
+if ($LASTEXITCODE -ne 0) { throw "Unable to generate the receiver token." }
+$passwordPepper = python -c "import secrets; print(secrets.token_hex(32))"
+if ($LASTEXITCODE -ne 0) { throw "Unable to generate the password secret." }
+$secrets = New-TemporaryFile
+try {
+    $values = @("RECEIVER_TOKEN=$receiverToken", "PASSWORD_PEPPER=$passwordPepper")
+    [System.IO.File]::WriteAllLines($secrets.FullName, $values)
+    npx wrangler deploy --secrets-file $secrets.FullName
+    if ($LASTEXITCODE -ne 0) { throw "Cloudflare deployment failed." }
+} finally {
+    Remove-Item -LiteralPath $secrets.FullName
+}
+```
+
+Wrangler 输出的 HTTPS 地址就是教师入口，也是教室端的 Worker URL。升级现有部署时，先应用远程 D1 迁移，再运行 npm run deploy。升级到支持自设密码的版本时，首次添加 PASSWORD_PEPPER，后续部署沿用这个密钥。
+
+## 创建和管理教师账号
+
+用超级管理员账号登录网页，打开「教师管理」。点击「添加教师」创建独立账号，或点击教师旁边的「编辑」修改登录账号、显示姓名、启用状态或密码。显示姓名会出现在以后发送的教室通知中。
+
+登录账号支持 3 至 32 个字符。首字符为字母或数字，其余还可以使用点、下划线或短横线。新密码支持 8 至 128 个字符。管理员可直接设置密码，也可生成随机密码。系统生成的密码只在操作成功后显示一次。
+
+老师登录后，点击右上角「修改密码」，输入当前密码和新密码。改密码、改登录账号或停用账号都会使旧会话失效，包括启用了记住登录的会话。
+
+教师登录时可以勾选「记住教师登录 30 天」。同一浏览器会自动恢复有效会话。其他登录的服务端有效期为 8 小时。点击「退出」可注销当前浏览器的会话。
+
+首次自行部署时，在应用远程 D1 迁移后用下列命令建立独立的超级管理员账号。
+
+```powershell
+python .\tools\manage_teacher.py admin-create superadmin "超级管理员" --out teacher-admin.sql
+npx wrangler d1 execute office-to-class --remote --file .\teacher-admin.sql
+```
+
+脚本将初始密码输出到当前终端。D1 执行成功后，将密码存入仅管理员可访问的位置。需要恢复管理员密码时，生成并应用新的 SQL。
+
+```powershell
+python .\tools\manage_teacher.py admin-reset superadmin --out teacher-admin-reset.sql
+npx wrangler d1 execute office-to-class --remote --file .\teacher-admin-reset.sql
+```
+
+## 启动 Windows 教室端
+
+1. 将 `OfficeToClass.exe` 复制到 Windows x64 教室电脑上可写的目录，再双击启动。EXE 自带 Python 和 Tcl/Tk。使用源码版时，安装 Python 3.11 或更新版本并保留 Tcl/Tk，然后在 `classroom` 目录双击 `start.cmd`。[GitHub Releases](https://github.com/xingnengmao666/Office-to-Class/releases/latest)
+2. 客户端会读取启动文件同目录的 `config.json`。从源码版换到 EXE 时，可以把已有的 `config.json` 复制到 EXE 同目录。首次配置或切换服务时，在「连接设置」填写接收 API 的 HTTPS 根地址和设备令牌，然后点击「保存并连接」。
+3. 最小化状态窗口后，程序在 Windows 通知区域继续收件。点击托盘图标可恢复窗口，右键菜单可打开窗口或退出。图标进入溢出区时，点击任务栏的「显示隐藏的图标」即可找到。
+4. 通知会在主屏工作区滑入并放大，置顶显示。点击「关闭」或按 Esc 后继续显示下一条。复制主屏的投影仪也会同步显示。
+
+教室端通过 HTTPS 直连 Worker，取件和回执都绕过系统与环境变量配置的代理。
+
+### 弹窗位置和开机自启
+
+- 打开「客户端设置」。X、Y 是弹窗左上角相对主屏工作区左上角的像素坐标。可以直接填写，也可以点「预览」，拖动预览窗的标题栏后点「使用此位置」。点「保存位置」后，下一条通知使用新坐标。点「恢复右上角」再保存即可恢复默认。分辨率变化时，弹窗会贴合工作区边缘以保持可见。
+- 在同一页点击开机自启旁的「启用」，为当前 Windows 账户注册计划任务。该账户登录桌面后，已配置连接的教室端会自动启动并进入托盘。点击「关闭」会删除该任务。移动目录或换到 EXE 版后，在原账户打开客户端并点击「启用」，即可更新任务的启动路径。
+
+### 设备令牌
+
+已配置的教室端会把令牌存放在启动文件旁的 `config.json`，字段为 `device_token`。这里的值应和已部署 Worker 的 `RECEIVER_TOKEN` 一致。
+
+Cloudflare 控制台和 Wrangler 可以列出已配置的密钥名称。若原令牌遗失，可在 `worker` 目录生成新值并覆盖 Worker 密钥。
+
+```powershell
+python .\tools\manage_teacher.py receiver-token
+npx wrangler secret put RECEIVER_TOKEN
+```
+
+把第一条命令生成的 43 字符令牌粘贴到 Wrangler 提示处，再把同一个值填到各教室端的「连接设置」。
+
+### Cloudflare Access 设备接入
+
+如果接收 API 启用了 Cloudflare Access，在管理台给接收路径（例如 notify.example.com/api/receiver/*）配置 Service Auth 策略，授权专用的服务令牌。在教室端打开「连接设置 → Access 服务认证」，填写令牌的 Client ID 和 Client Secret，再保存。Worker 的设备令牌仍用于应用内鉴权。[Cloudflare 服务令牌](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/)
+
+未使用 Access 的部署可留空这两项。接收端将服务令牌发给配置中的 HTTPS 地址。收到 Cloudflare 挑战、403 或限流响应时，终端会记录返回的 Ray ID 和重试等待时间，可用该 ID 在 Cloudflare 安全事件中查看命中的规则。Service Auth 处理 Access 鉴权，浏览器挑战仍由域名的安全规则控制。[Cloudflare 安全事件](https://developers.cloudflare.com/waf/analytics/security-events/)
+
+设备令牌只交给教室电脑。未显示的通知可在发送后 2 小时内补收，数据库每小时清理超过 24 小时的通知记录。待同步的显示回执存放在当前 Windows 用户的本地应用数据目录。
+
+接收端在创建窗口前开启 Windows DPI 感知，按显示器缩放比例绘制字体和通知窗口。网页与客户端的弹簧过渡遵循系统的减少动态效果或动画开关。
+
+### 在终端联调
+
+在教室端目录打开 PowerShell，运行 `python .\receiver.py`。同目录的 `config.json` 提供服务地址和设备令牌。终端会显示轮询、错误、弹窗和回执状态，正文显示在教室弹窗中。联调端和正式端共用同一教室队列，联调前先退出正式端。
+
+## 部署后验收
+
+| 场景 | 预期结果 |
+| --- | --- |
+| 账号权限与密码 | 超级管理员可为教师自设或重置密码。教师可验证当前密码后自行修改。 |
+| 记住登录 | 教师勾选后，同一浏览器在 30 天内可恢复有效会话。退出、停用或改密后需重新登录。 |
+| 多行中文通知 | 教师网页写入成功后显示「已提交」。教室端下一次轮询时在设定位置弹出正文、发送人和时间。 |
+| 连接设置与托盘 | 保存新地址和令牌后重新直连。最小化后可从托盘恢复并继续接收通知。右击图标可选择「退出」。 |
+| 弹窗位置 | 拖动预览并保存坐标，下一条通知在该位置显示。恢复右上角并保存后，通知回到默认位置。 |
+| 开机自启 | 启用后注销并登录原 Windows 账户，教室端出现在托盘。关闭自启并退出客户端后，再次登录桌面时客户端保持关闭。 |
+| 不同屏幕缩放比例 | 在 100%、150% 或 200% 缩放下，查看状态窗口、连接设置和右上角弹窗。 |
+| 连续通知与长文本 | 教室端依次显示通知，上一条关闭后显示下一条。长正文可以滚动。 |
+| 教室端离线与恢复 | 重新连接后补收最近 2 小时内未显示的通知。超过时限的通知不再弹出。 |
+| 请求与回执重试 | 同一草稿在提交响应丢失后重试，只生成一条通知。待确认回执写入本地后，接收端重启会先补交回执。 |
+
+网页设计参考 [Apple Design Skill](https://github.com/tzzs/apple-design-skill/blob/main/SKILL.md)。

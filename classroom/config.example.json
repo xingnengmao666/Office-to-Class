@@ -1,0 +1,6 @@
+{
+  "server_url": "https://office-to-class.YOUR-SUBDOMAIN.workers.dev",
+  "device_token": "PASTE_RECEIVER_TOKEN_HERE",
+  "access_client_id": "",
+  "access_client_secret": ""
+}
