@@ -18,7 +18,11 @@ const message = byId("message");
 const count = byId("count");
 const sendButton = byId("send-button");
 const adminPanel = byId("admin-panel");
-const adminNav = byId("admin-nav");
+const repliesPanel = byId("replies-panel");
+const replyList = byId("reply-list");
+const refreshReplies = byId("refresh-replies");
+const moreReplies = byId("more-replies");
+const replyDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
 const editor = byId("teacher-editor");
 const teacherPassword = byId("teacher-password");
 const teacherReset = byId("teacher-reset");
@@ -41,6 +45,8 @@ let attempt = null;
 let sending = false;
 let loggingOut = false;
 let changingPassword = false;
+let nextReply = null;
+let replyLoad = null;
 
 function status(id, text = "", tone = "") {
   const element = byId(id);
@@ -129,6 +135,7 @@ function refreshComposer() {
   passwordButton.disabled = sending || accountBusy;
   byId("to-send").disabled = accountBusy;
   byId("to-admin").disabled = accountBusy;
+  byId("to-replies").disabled = accountBusy;
   message.readOnly = sending || loggingOut;
 }
 
@@ -141,7 +148,10 @@ function clearDraft() {
 
 function showLogin(text = "", focus = false, tone = "error") {
   reveal(account, false);
-  reveal(adminNav, false);
+  replyLoad = null;
+  nextReply = null;
+  replyList.replaceChildren();
+  moreReplies.hidden = true;
   closeEditor();
   hideIssuedPassword();
   teachers = [];
@@ -159,7 +169,7 @@ function showAccount(teacher, focus = false) {
   currentUser = teacher;
   byId("account-name").textContent = teacher.displayName;
   reveal(account, true);
-  reveal(adminNav, teacher.role === "super_admin");
+  byId("to-admin").hidden = teacher.role !== "super_admin";
   status("login-status");
   refreshComposer();
   selectPage(teacher.role === "super_admin" ? adminPanel : sendPanel, focus);
@@ -173,7 +183,8 @@ function selectPage(panel, focus = true) {
     hideIssuedPassword();
   }
   for (const [button, section] of [
-    [byId("to-send"), sendPanel], [byId("to-admin"), adminPanel], [passwordButton, passwordPanel],
+    [byId("to-send"), sendPanel], [byId("to-replies"), repliesPanel],
+    [byId("to-admin"), adminPanel], [passwordButton, passwordPanel],
   ]) {
     if (panel === section) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
@@ -182,6 +193,9 @@ function selectPage(panel, focus = true) {
   if (panel === adminPanel) {
     if (focus) byId("admin-heading").focus();
     loadTeachers();
+  } else if (panel === repliesPanel) {
+    if (focus) byId("replies-heading").focus();
+    loadReplies();
   } else if (panel === passwordPanel) {
     byId("password-username").value = currentUser.username;
     if (focus) currentPassword.focus();
@@ -229,7 +243,8 @@ logoutButton.addEventListener("click", async () => {
     showLogin("", true);
   } catch {
     const statusId = activePanel === adminPanel ? "admin-status"
-      : activePanel === passwordPanel ? "password-status" : "send-status";
+      : activePanel === passwordPanel ? "password-status"
+      : activePanel === repliesPanel ? "replies-status" : "send-status";
     status(statusId, "退出失败，请稍后重试。", "error");
   } finally {
     loggingOut = false;
@@ -239,6 +254,54 @@ logoutButton.addEventListener("click", async () => {
 
 byId("to-send").addEventListener("click", () => selectPage(sendPanel));
 byId("to-admin").addEventListener("click", () => selectPage(adminPanel));
+byId("to-replies").addEventListener("click", () => selectPage(repliesPanel));
+refreshReplies.addEventListener("click", () => loadReplies());
+moreReplies.addEventListener("click", () => loadReplies(nextReply));
+
+function replyRow(reply) {
+  const row = document.createElement("li");
+  row.className = "reply-row";
+  const time = document.createElement("time");
+  time.dateTime = new Date(reply.createdAt).toISOString();
+  time.textContent = replyDate.format(reply.createdAt);
+  const body = document.createElement("p");
+  body.className = "reply-body";
+  body.textContent = reply.body;
+  const original = document.createElement("details");
+  original.className = "reply-original";
+  const summary = document.createElement("summary");
+  summary.textContent = "查看原通知（" + replyDate.format(reply.messageCreatedAt) + "）";
+  const originalBody = document.createElement("p");
+  originalBody.className = "reply-body";
+  originalBody.textContent = reply.messageBody;
+  original.append(summary, originalBody);
+  row.append(time, body, original);
+  return row;
+}
+
+async function loadReplies(before = null) {
+  const owner = currentUser;
+  const load = {};
+  replyLoad = load;
+  refreshReplies.disabled = moreReplies.disabled = true;
+  status("replies-status", "正在加载…");
+  try {
+    const { items, nextBefore } = await api(before === null ? "replies" : "replies?before=" + before);
+    if (replyLoad !== load || owner !== currentUser || activePanel !== repliesPanel) return;
+    const rows = items.map(replyRow);
+    if (before === null) replyList.replaceChildren(...rows);
+    else replyList.append(...rows);
+    nextReply = nextBefore;
+    moreReplies.hidden = nextReply === null;
+    status("replies-status", replyList.childElementCount ? "" : "还没有教室回复。");
+  } catch (error) {
+    if (replyLoad !== load || owner !== currentUser || activePanel !== repliesPanel) return;
+    if (error.status === 401) showLogin("登录已失效，请重新登录。", true);
+    else status("replies-status", "无法加载回复，请重试。", "error");
+  } finally {
+    if (replyLoad === load) refreshReplies.disabled = moreReplies.disabled = false;
+  }
+}
 
 function clearPasswordForm() {
   passwordForm.reset();
@@ -247,7 +310,7 @@ function clearPasswordForm() {
 
 passwordButton.addEventListener("click", () => {
   if (!currentUser || activePanel === passwordPanel) return;
-  returnFromPassword = activePanel === adminPanel ? adminPanel : sendPanel;
+  returnFromPassword = activePanel;
   selectPage(passwordPanel);
 });
 byId("cancel-password").addEventListener("click", () => selectPage(returnFromPassword));

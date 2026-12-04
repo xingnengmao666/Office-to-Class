@@ -17,9 +17,10 @@
         <span>办公室通知</span>
       </div>
       <div id="account" class="account" hidden>
-        <nav id="admin-nav" aria-label="工作区" hidden>
+        <nav id="workspace-nav" aria-label="工作区">
           <button id="to-send" class="nav-button" type="button">发送通知</button>
-          <button id="to-admin" class="nav-button" type="button">教师管理</button>
+          <button id="to-replies" class="nav-button" type="button">教室回复</button>
+          <button id="to-admin" class="nav-button" type="button" hidden>教师管理</button>
         </nav>
         <span id="account-name"></span>
         <button id="to-password" class="secondary compact" type="button">修改密码</button>
@@ -68,6 +69,16 @@
           <button id="send-button" class="primary" type="submit" disabled>发送通知</button>
         </div>
       </form>
+    </section>
+
+    <section id="replies-panel" class="card replies-card" aria-labelledby="replies-heading" hidden>
+      <div class="admin-heading">
+        <h1 id="replies-heading" tabindex="-1">教室回复</h1>
+        <button id="refresh-replies" class="secondary compact" type="button">刷新</button>
+      </div>
+      <p id="replies-status" class="status" role="status" aria-atomic="true"></p>
+      <ol id="reply-list" class="reply-list" aria-label="收到的回复"></ol>
+      <button id="more-replies" class="secondary compact" type="button" hidden>加载更早的回复</button>
     </section>
 
     <section id="password-panel" class="card login-card" aria-labelledby="password-heading" hidden>

@@ -25,18 +25,24 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.parse import urlencode, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+import updater
+from updater import NoRedirect
 
 
 POLL_SECONDS = 5
 REQUEST_TIMEOUT = 12
 MAX_BACKOFF = 60
 ACCESS_RETRY_SECONDS = 120
+MAX_MESSAGE_LENGTH = 500
 FROZEN = getattr(sys, "frozen", False)
 RESOURCE_DIR = Path(__file__).resolve().parent
 APP_DIR = Path(sys.executable).resolve().parent if FROZEN else RESOURCE_DIR
 CONFIG_FILE = APP_DIR / "config.json"
+UPDATE_CONFIG_FILE = APP_DIR / "update-source.json"
 ICON_FILE = RESOURCE_DIR / "receiver.ico"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 LOGGER = logging.getLogger(__name__)
@@ -100,7 +106,13 @@ BACKGROUND = "#f3f5f8"
 BLUE = "#005ecb"
 BLUE_HOVER = "#0873e8"
 PALE = "#e8eff8"
+ALERT_RED = "#e34b5b"
 FONT = "Microsoft YaHei UI"
+DEFAULT_FLASH_COUNT = 10
+MAX_FLASH_COUNT = 30
+DEFAULT_BORDER_WIDTH = 16
+MAX_BORDER_WIDTH = 24
+FLASH_DURATION_MS = 600
 
 SPRING = (
     (0.00, 0.00), (0.08, 0.115), (0.16, 0.435), (0.26, 0.78),
@@ -348,6 +360,7 @@ def animate_window(window, animation, start, end, alpha_start, alpha_end, durati
 class TrayIcon:
     CALLBACK = 0x8017
     OPEN_MENU = 0x8018
+    UPDATE_NOTICE = 0x8019
 
     def __init__(self):
         self.events = queue.SimpleQueue()
@@ -456,13 +469,21 @@ class TrayIcon:
         if not self.closed.is_set():
             if message == self.CALLBACK:
                 action = lparam & 0xFFFF
-                if action in (0x0202, 0x0203, 0x0400, 0x0401):
+                if action in (0x0202, 0x0203, 0x0400, 0x0401, 0x0405):
                     self.events.put(("restore", None))
                 elif action == (0x007B if self.version4 else 0x0205):
                     post_message(hwnd, self.OPEN_MENU, 0, 0)
                 return 0
             if message == self.OPEN_MENU:
                 self.open_menu(hwnd)
+                return 0
+            if message == self.UPDATE_NOTICE:
+                self.icon.uFlags = 0x0010  # NIF_INFO
+                self.icon.szInfoTitle = "教室通知更新已下载"
+                self.icon.szInfo = "打开教室通知，在主页点击「重启更新」。"
+                self.icon.dwInfoFlags = 0x0091  # INFO | NOSOUND | RESPECT_QUIET_TIME
+                notify_icon(1, ctypes.byref(self.icon))
+                self.icon.uFlags = 0x0087
                 return 0
             if self.taskbar_created and message == self.taskbar_created:
                 self.add()
@@ -496,27 +517,20 @@ def load_config() -> ConnectionSettings:
     if not isinstance(data, dict):
         raise ValueError("config.json 须为 JSON 对象。")
     return validate_connection(
-        data.get("server_url"), data.get("device_token"),
+        data.get("server_url"), data.get("device_token", ""),
         data.get("access_client_id", ""), data.get("access_client_secret", ""),
+        allow_unconfigured=True,
     )
 
 
-def validate_connection(server, token, access_id, access_secret) -> ConnectionSettings:
-    if not isinstance(server, str):
-        raise ValueError("请在 server_url 填写 Worker 的 HTTPS 地址。")
+def validate_connection(server, token, access_id, access_secret, *, allow_unconfigured=False) -> ConnectionSettings:
     try:
-        url = urlsplit(server.strip())
-        valid = (
-            url.scheme == "https" and url.hostname and url.username is None
-            and url.password is None and url.path in ("", "/")
-            and not url.query and not url.fragment and url.port in (None, 443)
-            and not any(char.isspace() for char in url.netloc)
-        )
-    except ValueError:
-        valid = False
-    if not valid:
-        raise ValueError("server_url 须为 Worker 的 HTTPS 根地址。")
-    if not isinstance(token, str) or not TOKEN.fullmatch(token):
+        url = updater.service_url(server)
+        if url.query:
+            raise ValueError("Unexpected query")
+    except ValueError as error:
+        raise ValueError("请填写通知服务的 HTTP 或 HTTPS 地址。") from error
+    if not (allow_unconfigured and token == "") and (not isinstance(token, str) or not TOKEN.fullmatch(token)):
         raise ValueError("device_token 须填写与 Worker 一致的 43 字符设备令牌。")
     if not isinstance(access_id, str) or not isinstance(access_secret, str):
         raise ValueError("Cloudflare Access 凭据须为文本。")
@@ -524,8 +538,8 @@ def validate_connection(server, token, access_id, access_secret) -> ConnectionSe
     if access_id or access_secret:
         if not all(re.fullmatch(r"[!-~]{1,256}", value) for value in (access_id, access_secret)):
             raise ValueError("Cloudflare Access 的 Client ID 和 Client Secret 须成对填写。")
-    hostname = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
-    return ConnectionSettings(f"https://{hostname}", token, access_id, access_secret)
+    path = url.path.rstrip("/").removesuffix("/api/receiver/next").removesuffix("/api/receiver")
+    return ConnectionSettings(url._replace(path=path).geturl(), token, access_id, access_secret)
 
 
 def save_config(connection: ConnectionSettings) -> None:
@@ -545,19 +559,47 @@ def write_json(path: Path, data) -> None:
         pending.unlink(missing_ok=True)
 
 
-def load_popup_position(path: Path) -> tuple[int, int] | None:
+def load_update_source() -> str:
+    try:
+        settings = json.loads(UPDATE_CONFIG_FILE.read_text(encoding="utf-8-sig"))
+        return updater.service_url(settings["manifest_url"]).geturl()
+    except FileNotFoundError:
+        return updater.MANIFEST_URL
+    except (OSError, ValueError, TypeError, KeyError):
+        LOGGER.warning("无法读取更新源设置，使用默认地址。")
+        return updater.MANIFEST_URL
+
+
+@dataclass(frozen=True)
+class PopupSettings:
+    position: tuple[int, int] | None = None
+    flash_count: int = DEFAULT_FLASH_COUNT
+    border_width: int = DEFAULT_BORDER_WIDTH
+
+
+def load_popup_settings(path: Path) -> PopupSettings:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if data is None:
-            return None
-        if isinstance(data, list) and len(data) == 2 and all(type(value) is int and value >= 0 for value in data):
-            return data[0], data[1]
     except FileNotFoundError:
-        return None
+        return PopupSettings()
     except (OSError, ValueError):
-        pass
-    LOGGER.info("无法读取弹窗位置，使用默认右上角。")
-    return None
+        LOGGER.info("无法读取弹窗设置，使用默认设置。")
+        return PopupSettings()
+
+    if not isinstance(data, dict):
+        data = {"position": data}  # Older clients saved only the coordinates or null.
+    coordinates = data.get("position")
+    position = None
+    if (isinstance(coordinates, list) and len(coordinates) == 2
+            and all(type(value) is int and value >= 0 for value in coordinates)):
+        position = (coordinates[0], coordinates[1])
+    count = data.get("flash_count", DEFAULT_FLASH_COUNT)
+    width = data.get("border_width", DEFAULT_BORDER_WIDTH)
+    if type(count) is not int or not 1 <= count <= MAX_FLASH_COUNT:
+        count = DEFAULT_FLASH_COUNT
+    if type(width) is not int or not 1 <= width <= MAX_BORDER_WIDTH:
+        width = DEFAULT_BORDER_WIDTH
+    return PopupSettings(position, count, width)
 
 
 def startup_task(mode: str) -> str:
@@ -613,11 +655,6 @@ def lock_instance(state_dir: Path):
     except OSError:
         handle.close()
         raise
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 class RequestRejected(Exception):
@@ -697,6 +734,26 @@ def explain_http_error(error: HTTPError) -> RequestRejected:
     return RequestRejected(code, detail, delay, ray)
 
 
+def valid_id(value) -> bool:
+    return type(value) is int and 1 <= value <= 2**53 - 1
+
+
+def valid_message(data, *, notification=False) -> bool:
+    return (
+        isinstance(data, dict)
+        and valid_id(data.get("id"))
+        and type(data.get("createdAt")) is int
+        and 0 < data["createdAt"] < 32503680000000
+        and isinstance(data.get("body"), str)
+        and 1 <= len(data["body"]) <= MAX_MESSAGE_LENGTH
+        and (not notification or isinstance(data.get("senderName"), str))
+    )
+
+
+def message_time(message):
+    return datetime.fromtimestamp(message["createdAt"] / 1000).strftime("%Y-%m-%d %H:%M")
+
+
 class ClassroomApi:
     def __init__(self, settings: ConnectionSettings):
         self.origin = settings.origin
@@ -730,8 +787,9 @@ class ClassroomApi:
                 return None
             if response.status != 200 or payload is not None or response.headers.get_content_type() != "application/json":
                 raise ValueError("Unexpected receiver API response")
-            body = response.read(16385)
-            if len(body) > 16384:
+            size_limit = 128 * 1024
+            body = response.read(size_limit + 1)
+            if len(body) > size_limit:
                 raise ValueError("Response exceeds the size limit")
             return json.loads(body)
 
@@ -739,21 +797,31 @@ class ClassroomApi:
         data = self.request("next")
         if data is None:
             return None
-        if (
-            not isinstance(data, dict)
-            or type(data.get("id")) is not int or data["id"] < 1
-            or type(data.get("createdAt")) is not int
-            or not 0 < data["createdAt"] < 32503680000000
-            or not isinstance(data.get("body"), str)
-            or not 1 <= len(data["body"]) <= 500
-            or not isinstance(data.get("senderName"), str)
-        ):
+        if not valid_message(data, notification=True):
             raise ValueError("Invalid message response")
         return data
 
     def acknowledge(self, message_id: int) -> None:
         if self.request("ack", {"id": message_id}) is not None:
             raise ValueError("Invalid acknowledgment response")
+
+    def read_page(self, endpoint, before, **query):
+        if before is not None:
+            query["before"] = before
+        if query:
+            endpoint += "?" + urlencode(query)
+        data = self.request(endpoint)
+        if isinstance(data, dict):
+            items, cursor = data.get("items"), data.get("nextBefore")
+            if (isinstance(items, list)
+                    and all(valid_message(item, notification=endpoint.startswith("history")) for item in items)
+                    and (cursor is None or (valid_id(cursor) and items and cursor == items[-1]["id"]))):
+                return items, cursor
+        raise ValueError("Invalid history response")
+
+    def send_reply(self, message_id: int, body: str, request_id: str) -> None:
+        if self.request("replies", {"id": message_id, "body": body, "requestId": request_id}) is not None:
+            raise ValueError("Invalid reply response")
 
 
 class PendingReceipt:
@@ -857,6 +925,279 @@ class Receiver:
         self.popup_actions.put("stop")
 
 
+class HistoryWindow:
+    def __init__(self, owner, connection):
+        self.api = ClassroomApi(connection)
+        self.messages = {}
+        self.message_ids = []
+        self.current = None
+        self.target = None
+        self.replies = []
+        self.history_before = None
+        self.replies_before = None
+        self.drafts = {}
+        self.attempts = {}
+        self.timer = None
+
+        pixels, fonts = owner.pixels, owner.fonts
+        self.window = window = tk.Toplevel(owner.root, bg=SURFACE)
+        window.withdraw()
+        window.title("通知历史")
+        window.protocol("WM_DELETE_WINDOW", window.withdraw)
+        left, top, right, bottom = primary_work_area(owner.root)
+        width = min(pixels(860), round((right - left) * .94))
+        height = min(pixels(620), round((bottom - top) * .9))
+        window.geometry(f"{width}x{height}+{(left + right - width) // 2}+{(top + bottom - height) // 2}")
+        window.minsize(min(width, pixels(560)), min(height, pixels(420)))
+
+        panel = tk.Frame(window, bg=SURFACE, padx=pixels(18), pady=pixels(15))
+        panel.pack(fill="both", expand=True)
+        toolbar = tk.Frame(panel, bg=SURFACE)
+        toolbar.pack(fill="x", pady=(0, pixels(12)))
+        tk.Label(toolbar, text="通知历史", font=fonts["title"], fg=INK, bg=SURFACE).pack(side="left")
+        self.refresh = owner.action(toolbar, "刷新", self.load_history)
+        self.refresh.pack(side="right")
+
+        content = tk.Frame(panel, bg=SURFACE)
+        content.pack(fill="both", expand=True)
+        content.columnconfigure(0, weight=1, uniform="history")
+        content.columnconfigure(1, weight=2, uniform="history")
+        content.rowconfigure(0, weight=1)
+        sidebar = tk.Frame(content, bg=SURFACE)
+        sidebar.grid(row=0, column=0, sticky="nsew", padx=(0, pixels(14)))
+        thread = tk.Frame(content, bg=SURFACE)
+        thread.grid(row=0, column=1, sticky="nsew")
+
+        self.older_messages = owner.action(sidebar, "更早通知", lambda: self.load_history(self.history_before))
+        self.older_messages.pack(side="bottom", fill="x", pady=(pixels(7), 0))
+        list_scroll = ttk.Scrollbar(sidebar, orient="vertical")
+        list_scroll.pack(side="right", fill="y")
+        self.list = tk.Listbox(
+            sidebar, width=1, bg=BACKGROUND, fg=INK, selectbackground=PALE, selectforeground=BLUE,
+            font=fonts["small"], relief="flat", highlightthickness=1, highlightbackground=PALE,
+            highlightcolor=BLUE, exportselection=False, yscrollcommand=list_scroll.set,
+        )
+        self.list.pack(side="left", fill="both", expand=True)
+        self.list.bind("<<ListboxSelect>>", self.on_select)
+        list_scroll.configure(command=self.list.yview)
+
+        reading = tk.Frame(thread, bg=BACKGROUND)
+        reading.pack(fill="both", expand=True)
+        reply_scroll = ttk.Scrollbar(reading, orient="vertical")
+        reply_scroll.pack(side="right", fill="y")
+        self.thread_text = tk.Text(
+            reading, width=1, height=1, bg=BACKGROUND, fg=INK, font=fonts["body"],
+            wrap="word", borderwidth=0, padx=pixels(10), pady=pixels(8), spacing3=pixels(4),
+            highlightthickness=1, highlightbackground=PALE, highlightcolor=BLUE,
+            state="disabled", yscrollcommand=reply_scroll.set,
+        )
+        self.thread_text.pack(side="left", fill="both", expand=True)
+        reply_scroll.configure(command=self.thread_text.yview)
+        self.thread_text.tag_configure("sender", font=fonts["title"], foreground=INK)
+        self.thread_text.tag_configure("label", font=fonts["button"], foreground=BLUE)
+        self.thread_text.tag_configure("time", font=fonts["small"], foreground=MUTED)
+
+        self.compose = tk.Frame(thread, bg=SURFACE)
+        tk.Label(self.compose, text=f"回复老师（最多 {MAX_MESSAGE_LENGTH} 字）",
+                 font=fonts["small"], fg=INK, bg=SURFACE).pack(anchor="w", pady=(pixels(7), pixels(2)))
+        self.draft = tk.Text(
+            self.compose, width=1, height=3, bg=BACKGROUND, fg=INK, font=fonts["body"],
+            wrap="word", relief="flat", padx=pixels(8), pady=pixels(4),
+            highlightthickness=1, highlightbackground=PALE, highlightcolor=BLUE,
+        )
+        self.draft.pack(fill="x")
+        actions = tk.Frame(self.compose, bg=SURFACE)
+        actions.pack(fill="x", pady=(pixels(5), 0))
+        self.send = owner.action(actions, "发送回复", self.send_reply, primary=True)
+        self.send.pack(side="right")
+        self.older_replies = owner.action(actions, "更早回复", lambda: self.load_replies(self.replies_before))
+        self.older_replies.pack(side="left")
+
+        self.feedback = tk.StringVar(master=window)
+        tk.Label(panel, textvariable=self.feedback, fg=MUTED, bg=SURFACE, font=fonts["small"],
+                 wraplength=width - pixels(44), justify="left").pack(anchor="w", pady=(pixels(6), 0))
+        self.render_thread()
+        self.update_controls()
+
+    def show(self, message=None):
+        self.window.deiconify()
+        self.window.lift()
+        if message is not None:
+            self.target = message
+        if self.timer is None:
+            self.load_history()
+
+    def destroy(self):
+        if self.timer is not None:
+            self.window.after_cancel(self.timer)
+        self.window.destroy()
+
+    def update_controls(self):
+        idle = self.timer is None
+        states = (
+            (self.refresh, idle), (self.list, idle),
+            (self.older_messages, idle and self.history_before is not None),
+            (self.draft, idle and self.current is not None), (self.send, idle and self.current is not None),
+            (self.older_replies, idle and self.replies_before is not None),
+        )
+        for widget, enabled in states:
+            widget.configure(state="normal" if enabled else "disabled")
+
+    def request(self, operation, completed, failure):
+        outcome = queue.SimpleQueue()
+
+        def work():
+            try:
+                outcome.put((operation(), None))
+            except (RequestRejected, OSError, ValueError) as error:
+                outcome.put((None, error))
+
+        def check():
+            try:
+                result, error = outcome.get_nowait()
+            except queue.Empty:
+                self.timer = self.window.after(60, check)
+                return
+            self.timer = None
+            self.update_controls()
+            if error is None:
+                completed(result)
+            else:
+                if isinstance(error, RequestRejected):
+                    failure_detail = f"（HTTP {error.code}，{error}）"
+                else:
+                    failure_detail = ""
+                self.feedback.set(failure + failure_detail)
+            self.open_target()
+
+        self.timer = self.window.after(60, check)
+        self.update_controls()
+        threading.Thread(target=work, daemon=True, name="classroom-history").start()
+
+    def open_target(self):
+        if self.target is None or self.timer is not None:
+            return
+        message, self.target = self.target, None
+        self.messages[message["id"]] = message
+        self.select_message(message)
+
+    def load_history(self, before=None):
+        self.feedback.set("正在加载通知…")
+
+        def loaded(page):
+            items, self.history_before = page
+            if before is None:
+                self.messages.clear()
+                if self.current is not None:
+                    self.messages[self.current["id"]] = self.current
+            self.messages.update((item["id"], item) for item in items)
+            if before is None and self.target is None and items:
+                self.target = self.current or items[0]
+            self.render_messages()
+            self.update_controls()
+            self.feedback.set("")
+
+        self.request(lambda: self.api.read_page("history", before), loaded, "无法加载通知，请刷新重试。")
+
+    def render_messages(self):
+        self.message_ids = sorted(self.messages, reverse=True)
+        first_row = self.list.nearest(0) if self.list.size() else 0
+        self.list.delete(0, "end")
+        for index, message_id in enumerate(self.message_ids):
+            message = self.messages[message_id]
+            self.list.insert("end", f'{message["senderName"]}  {message_time(message)}')
+            if index % 2 == 0:
+                self.list.itemconfigure(index, background=SURFACE)
+        self.list.yview(first_row)
+        if self.current is not None:
+            index = self.message_ids.index(self.current["id"])
+            self.list.selection_set(index)
+            self.list.activate(index)
+
+    def on_select(self, _event):
+        selected = self.list.curselection()
+        if selected and self.timer is None:
+            message = self.messages[self.message_ids[selected[0]]]
+            if message != self.current:
+                self.select_message(message)
+
+    def select_message(self, message):
+        if self.current is not None:
+            self.drafts[self.current["id"]] = self.draft.get("1.0", "end-1c")
+        self.current = message
+        self.replies = []
+        self.replies_before = None
+        self.compose.pack(fill="x")
+        self.draft.configure(state="normal")
+        self.draft.delete("1.0", "end")
+        self.draft.insert("1.0", self.drafts.get(message["id"], ""))
+        self.render_messages()
+        self.list.see(self.message_ids.index(message["id"]))
+        self.render_thread()
+        self.load_replies()
+
+    def render_thread(self):
+        text = self.thread_text
+        text.configure(state="normal")
+        text.delete("1.0", "end")
+        if self.current is None:
+            text.insert("end", "暂无通知。", "time")
+        else:
+            text.insert("end", self.current["senderName"] + "\n", "sender")
+            text.insert("end", message_time(self.current) + "\n\n", "time")
+            text.insert("end", self.current["body"] + "\n\n")
+            for reply in self.replies:
+                text.insert("end", "教室回复  ", "label")
+                text.insert("end", message_time(reply) + "\n", "time")
+                text.insert("end", reply["body"] + "\n\n")
+        text.configure(state="disabled")
+
+    def load_replies(self, before=None, *, sent=False):
+        message_id = self.current["id"]
+        self.feedback.set("回复已发送，正在同步…" if sent else "正在加载回复…")
+
+        def loaded(page):
+            items, self.replies_before = page
+            if before is None:
+                self.replies = items
+            else:
+                self.replies.extend(items)
+            first_line = self.thread_text.index("@0,0")
+            self.render_thread()
+            if before is not None:
+                self.thread_text.yview(first_line)
+            self.update_controls()
+            self.feedback.set("回复已发送。" if sent else "")
+
+        failure = "回复已发送。加载失败，请刷新重试。" if sent else "无法加载回复，请刷新重试。"
+        self.request(lambda: self.api.read_page("replies", before, id=message_id), loaded, failure)
+
+    def send_reply(self):
+        message_id = self.current["id"]
+        body = self.draft.get("1.0", "end-1c").strip()
+        if not 1 <= len(body) <= MAX_MESSAGE_LENGTH or re.search(r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]", body):
+            self.feedback.set(f"请输入 1 至 {MAX_MESSAGE_LENGTH} 字的有效回复。")
+            self.draft.focus_set()
+            return
+        attempt = self.attempts.get(message_id)
+        if attempt is None or attempt[0] != body:
+            attempt = self.attempts[message_id] = (body, str(uuid4()))
+        self.feedback.set("正在发送回复…")
+
+        def sent(_result):
+            self.attempts.pop(message_id, None)
+            self.draft.delete("1.0", "end")
+            self.load_replies(sent=True)
+
+        self.request(lambda: self.api.send_reply(message_id, *attempt), sent, "回复发送结果未确认，请重试。")
+
+    def has_pending_reply(self) -> bool:
+        current_id = self.current["id"] if self.current else None
+        return (self.timer is not None
+                or bool(self.draft.get("1.0", "end-1c").strip())
+                or any(draft.strip() for message_id, draft in self.drafts.items() if message_id != current_id))
+
+
 class ClassroomWindow:
     def __init__(self, root: tk.Tk, state_dir: Path, *, start_in_tray: bool):
         self.root = root
@@ -872,23 +1213,41 @@ class ClassroomWindow:
         self.tray = None
         self.popup = None
         self.preview = None
+        self.history = None
         self.dismiss_popup = None
         self.visible = True
         self.quitting = False
         self.disposed = False
+        self.start_in_tray = start_in_tray
+        self.update_text = tk.StringVar(value=f"客户端 {updater.VERSION}")
+        self.update_events = queue.SimpleQueue()
+        self.update_lock = threading.Lock()
+        self.update_busy = False
+        self.update_cancel = threading.Event()
+        self.update_source = load_update_source()
+        self.update_address = tk.StringVar(value=self.update_source)
+        self.update_feedback = tk.StringVar()
+        self.update_buttons = []
+        self.update_notice = False
+        self.staged_update = None
+        self.update_helper = None
+        self.installing_update = False
 
         self.status = tk.StringVar(value="正在读取连接设置…")
+        self.saved_connection = None
         self.address = tk.StringVar()
         self.token = tk.StringVar()
         self.access_id = tk.StringVar()
         self.access_secret = tk.StringVar()
         self.connection_label = tk.StringVar(value="尚未配置 Worker")
         self.error = tk.StringVar()
-        self.position_file = state_dir / "popup-position.json"
-        self.popup_position = load_popup_position(self.position_file)
+        self.popup_settings_file = state_dir / "popup-position.json"
+        self.popup_settings = load_popup_settings(self.popup_settings_file)
         self.position_x = tk.StringVar()
         self.position_y = tk.StringVar()
-        self.position_feedback = tk.StringVar()
+        self.flash_count = tk.StringVar()
+        self.border_width = tk.StringVar()
+        self.popup_feedback = tk.StringVar()
         self.startup_status = tk.StringVar(value="开机自启")
         self.startup_events = queue.SimpleQueue()
         self.startup_busy = False
@@ -904,15 +1263,16 @@ class ClassroomWindow:
         root.protocol("WM_DELETE_WINDOW", self.close)
         left, top, right, bottom = primary_work_area(root)
         width = min(self.pixels(560), round((right - left) * .9))
-        height = min(self.pixels(398), round((bottom - top) * .9))
+        height = min(self.pixels(432), round((bottom - top) * .9))
         root.geometry(f"{width}x{height}+{(left + right - width) // 2}+{(top + bottom - height) // 2}")
-        root.minsize(min(width, self.pixels(410)), min(height, self.pixels(325)))
+        root.minsize(min(width, self.pixels(445)), min(height, self.pixels(425)))
 
         self.pages = {
             "home": self.build_home(),
             "client": self.build_client_settings(),
             "settings": self.build_settings(),
             "access": self.build_access_settings(),
+            "updates": self.build_update_settings(),
         }
         try:
             initial = load_config()
@@ -922,9 +1282,14 @@ class ClassroomWindow:
             self.status.set("尚未连接，请在连接设置中填写地址和令牌。")
             self.page = "settings"
         else:
+            self.saved_connection = initial
             self.fill_connection(initial)
-            self.connect(initial)
-            self.page = "home"
+            if initial.device_token:
+                self.connect(initial)
+                self.page = "home"
+            else:
+                self.status.set("通知地址已保存，填写设备令牌后开始接收。")
+                self.page = "settings"
         self.pages[self.page].place(relwidth=1, relheight=1)
 
         root.attributes("-alpha", 0)
@@ -943,6 +1308,8 @@ class ClassroomWindow:
             animate_window(root, self.window_animation, (x, y + self.pixels(16), w, h),
                            self.normal_bounds, 0, 1, 420, lambda: None)
         root.after(75, self.receive_events)
+        if FROZEN:
+            root.after(5000, self.auto_check_update)
 
     def pixels(self, amount: int) -> int:
         return round(amount * self.scale)
@@ -962,7 +1329,8 @@ class ClassroomWindow:
         self.status_label.configure(wraplength=self.pixels(415))
         self.settings_feedback.configure(wraplength=self.pixels(450))
         self.access_feedback.configure(wraplength=self.pixels(450))
-        self.position_label.configure(wraplength=self.pixels(312))
+        self.update_feedback_label.configure(wraplength=self.pixels(450))
+        self.popup_feedback_label.configure(wraplength=self.pixels(312))
 
     def card(self):
         page = tk.Frame(self.root, bg=BACKGROUND)
@@ -1003,6 +1371,9 @@ class ClassroomWindow:
         self.status_label = tk.Label(details, textvariable=self.status, font=self.fonts["body"], fg=INK,
                                      bg=BACKGROUND, wraplength=self.pixels(415), justify="left")
         self.status_label.pack(anchor="w", pady=(self.pixels(5), 0))
+        self.history_button = self.action(card, "通知历史", self.open_history, primary=True)
+        self.history_button.configure(state="disabled")
+        self.history_button.pack(anchor="w", pady=(self.pixels(14), 0))
 
         actions = tk.Frame(card, bg=SURFACE)
         actions.pack(side="bottom", fill="x")
@@ -1010,6 +1381,16 @@ class ClassroomWindow:
         self.action(actions, "客户端设置", self.open_client_settings).pack(side="right", padx=(0, self.pixels(8)))
         self.minimize_button = self.action(actions, "最小化到托盘", self.minimize)
         self.minimize_button.pack(side="right", padx=(0, self.pixels(8)))
+
+        update_row = tk.Frame(card, bg=SURFACE)
+        update_row.pack(side="bottom", fill="x", pady=(0, self.pixels(8)))
+        tk.Label(update_row, textvariable=self.update_text, font=self.fonts["small"],
+                 fg=MUTED, bg=SURFACE).pack(side="left")
+        self.action(update_row, "更新设置", self.open_update_settings).pack(side="right")
+        if FROZEN:
+            button = self.action(update_row, "检查更新", self.update_action)
+            button.pack(side="right", padx=(0, self.pixels(8)))
+            self.update_buttons.append(button)
         return page
 
     def build_client_settings(self):
@@ -1019,25 +1400,32 @@ class ClassroomWindow:
         actions = tk.Frame(card, bg=SURFACE)
         actions.pack(side="bottom", fill="x")
         self.action(actions, "返回", lambda: self.switch_page("home")).pack(side="left")
-        self.action(actions, "保存位置", self.save_position, primary=True).pack(side="right")
-        self.action(actions, "预览", self.preview_position).pack(side="right", padx=(0, self.pixels(6)))
+        self.action(actions, "保存设置", self.save_popup_settings, primary=True).pack(side="right")
+        self.action(actions, "预览", self.preview_popup).pack(side="right", padx=(0, self.pixels(6)))
         self.action(actions, "恢复右上角", self.reset_position).pack(side="right", padx=(0, self.pixels(6)))
 
         tk.Label(card, text="从主屏工作区左上角计算，留空则使用右上角。", font=self.fonts["small"],
                  fg=MUTED, bg=SURFACE).pack(anchor="w", pady=(self.pixels(5), 0))
         fields = tk.Frame(card, bg=SURFACE)
         fields.pack(fill="x")
-        for column, (label, value) in enumerate((("X（像素）", self.position_x), ("Y（像素）", self.position_y))):
+        for column in range(2):
+            fields.columnconfigure(column, weight=1, uniform="popup-fields")
+        inputs = (
+            ("X（像素）", self.position_x), ("Y（像素）", self.position_y),
+            (f"闪动次数（1–{MAX_FLASH_COUNT}）", self.flash_count),
+            ("红框宽度（像素）", self.border_width),
+        )
+        for index, (label, value) in enumerate(inputs):
+            row, column = divmod(index, 2)
             field = tk.Frame(fields, bg=SURFACE)
-            field.grid(row=0, column=column, sticky="ew", padx=(self.pixels(6) * column, 0))
-            fields.columnconfigure(column, weight=1, uniform="coordinates")
-            entry = self.form_entry(field, label, value, self.save_position)
-            if column == 0:
+            field.grid(row=row, column=column, sticky="ew", padx=(self.pixels(6) * column, 0))
+            entry = self.form_entry(field, label, value, self.save_popup_settings)
+            if index == 0:
                 self.position_entry = entry
 
-        self.position_label = tk.Label(card, textvariable=self.position_feedback, font=self.fonts["small"],
-                                       fg=MUTED, bg=SURFACE, wraplength=self.pixels(312), justify="left")
-        self.position_label.pack(anchor="w", pady=(self.pixels(5), 0))
+        self.popup_feedback_label = tk.Label(card, textvariable=self.popup_feedback, font=self.fonts["small"],
+                                             fg=MUTED, bg=SURFACE, wraplength=self.pixels(312), justify="left")
+        self.popup_feedback_label.pack(anchor="w", pady=(self.pixels(5), 0))
 
         startup = tk.Frame(card, bg=SURFACE)
         startup.pack(fill="x", pady=(self.pixels(9), 0))
@@ -1052,14 +1440,17 @@ class ClassroomWindow:
     def build_settings(self):
         page, card = self.card()
         tk.Label(card, text="连接设置", font=self.fonts["title"], fg=INK, bg=SURFACE).pack(anchor="w")
-        self.address_entry = self.form_entry(card, "接收 API 地址", self.address, self.save_settings)
+        self.address_entry = self.form_entry(card, "通知服务 URL", self.address, self.save_settings)
         self.form_entry(card, "设备令牌", self.token, self.save_settings, masked=True)
+        tk.Label(card, text="可先保存通知地址，稍后再填写设备令牌。", font=self.fonts["small"],
+                 fg=MUTED, bg=SURFACE).pack(anchor="w", pady=(self.pixels(5), 0))
         self.settings_feedback = self.connection_feedback(card)
         actions = tk.Frame(card, bg=SURFACE)
         actions.pack(side="bottom", fill="x")
-        self.action(actions, "保存并连接", self.save_settings, primary=True).pack(side="right")
+        self.action(actions, "保存设置", self.save_settings, primary=True).pack(side="right")
         self.action(actions, "返回", self.cancel_settings).pack(side="right", padx=(0, self.pixels(8)))
         self.action(actions, "Access 服务认证", lambda: self.switch_page("access")).pack(side="left")
+        self.action(actions, "更新设置", self.open_update_settings).pack(side="left", padx=(self.pixels(6), 0))
         return page
 
     def build_access_settings(self):
@@ -1072,10 +1463,31 @@ class ClassroomWindow:
         self.access_feedback = self.connection_feedback(card)
         actions = tk.Frame(card, bg=SURFACE)
         actions.pack(side="bottom", fill="x")
-        self.action(actions, "保存并连接", self.save_settings, primary=True).pack(side="right")
+        self.action(actions, "保存设置", self.save_settings, primary=True).pack(side="right")
         self.action(actions, "返回连接设置", lambda: self.switch_page("settings")).pack(
             side="right", padx=(0, self.pixels(8)),
         )
+        return page
+
+    def build_update_settings(self):
+        page, card = self.card()
+        tk.Label(card, text="更新设置", font=self.fonts["title"], fg=INK, bg=SURFACE).pack(anchor="w")
+        self.update_entry = self.form_entry(card, "更新清单 URL", self.update_address, self.save_update_source)
+        self.update_feedback_label = tk.Label(card, textvariable=self.update_feedback, font=self.fonts["small"],
+                                              fg=INK, bg=SURFACE, wraplength=self.pixels(450), justify="left")
+        self.update_feedback_label.pack(anchor="w", pady=(self.pixels(8), 0))
+        tk.Label(card, textvariable=self.update_text, font=self.fonts["small"], fg=MUTED,
+                 bg=SURFACE).pack(anchor="w", pady=(self.pixels(8), 0))
+        actions = tk.Frame(card, bg=SURFACE)
+        actions.pack(side="bottom", fill="x")
+        self.action(actions, "返回", lambda: self.switch_page(self.update_return_page)).pack(side="left")
+        self.action(actions, "填入默认地址", lambda: self.update_address.set(updater.MANIFEST_URL)).pack(
+            side="left", padx=(self.pixels(6), 0))
+        self.action(actions, "保存更新源", self.save_update_source, primary=True).pack(side="right")
+        if FROZEN:
+            button = self.action(actions, "检查更新", self.update_action)
+            button.pack(side="right", padx=(0, self.pixels(6)))
+            self.update_buttons.append(button)
         return page
 
     def form_entry(self, card, label, value, submit, masked=False):
@@ -1128,14 +1540,19 @@ class ClassroomWindow:
                 self.access_entry.focus_set()
             elif page == "client":
                 self.position_entry.focus_set()
+            elif page == "updates":
+                self.update_entry.focus_set()
 
         self.page_animation.play(375, draw, finish)
 
     def open_client_settings(self) -> None:
-        x, y = self.popup_position if self.popup_position is not None else ("", "")
+        settings = self.popup_settings
+        x, y = settings.position if settings.position is not None else ("", "")
         self.position_x.set(x)
         self.position_y.set(y)
-        self.position_feedback.set("")
+        self.flash_count.set(settings.flash_count)
+        self.border_width.set(settings.border_width)
+        self.popup_feedback.set("")
         self.switch_page("client")
         self.update_startup("query")
 
@@ -1147,35 +1564,48 @@ class ClassroomWindow:
             raise ValueError("请输入两个非负整数坐标，或将两项留空。")
         return int(x), int(y)
 
+    def popup_settings_draft(self) -> PopupSettings:
+        position = self.position_draft()
+        count, width = self.flash_count.get().strip(), self.border_width.get().strip()
+        if not re.fullmatch(r"[0-9]{1,2}", count) or not 1 <= int(count) <= MAX_FLASH_COUNT:
+            raise ValueError(f"闪动次数请输入 1–{MAX_FLASH_COUNT} 之间的整数。")
+        if not re.fullmatch(r"[0-9]{1,2}", width) or not 1 <= int(width) <= MAX_BORDER_WIDTH:
+            raise ValueError(f"红框宽度请输入 1–{MAX_BORDER_WIDTH} 之间的整数。")
+        return PopupSettings(position, int(count), int(width))
+
     def reset_position(self) -> None:
         self.position_x.set("")
         self.position_y.set("")
-        self.position_feedback.set("点击「保存位置」恢复右上角。")
+        self.popup_feedback.set("点击「保存设置」恢复右上角。")
 
-    def save_position(self) -> None:
+    def save_popup_settings(self) -> None:
         try:
-            position = self.position_draft()
-            write_json(self.position_file, position)
+            settings = self.popup_settings_draft()
+            write_json(self.popup_settings_file, {
+                "position": settings.position,
+                "flash_count": settings.flash_count,
+                "border_width": settings.border_width,
+            })
         except ValueError as error:
-            self.position_feedback.set(str(error))
+            self.popup_feedback.set(str(error))
             return
         except OSError:
-            self.position_feedback.set("无法保存位置，请检查本地应用数据目录权限。")
+            self.popup_feedback.set("无法保存弹窗设置，请检查本地应用数据目录权限。")
             return
-        self.popup_position = position
-        self.position_feedback.set("位置已保存，下条通知生效。")
+        self.popup_settings = settings
+        self.popup_feedback.set("弹窗设置已保存，下条通知生效。")
 
-    def preview_position(self) -> None:
+    def preview_popup(self) -> None:
         if self.popup is not None:
-            self.position_feedback.set("请先关闭正在显示的通知。")
+            self.popup_feedback.set("请先关闭正在显示的通知。")
             return
         try:
-            position = self.position_draft()
+            settings = self.popup_settings_draft()
         except ValueError as error:
-            self.position_feedback.set(str(error))
+            self.popup_feedback.set(str(error))
             return
-        self.position_feedback.set("")
-        self.show_notification(None, None, position)
+        self.popup_feedback.set("")
+        self.show_notification(None, None, settings)
 
     def update_startup(self, mode: str) -> None:
         if self.startup_busy:
@@ -1203,7 +1633,7 @@ class ClassroomWindow:
 
     def cancel_settings(self) -> None:
         self.error.set("")
-        self.fill_connection(self.connection)
+        self.fill_connection(self.saved_connection)
         self.switch_page("home")
 
     def save_settings(self) -> None:
@@ -1212,12 +1642,18 @@ class ClassroomWindow:
         try:
             connection = validate_connection(
                 self.address.get(), self.token.get(), self.access_id.get(), self.access_secret.get(),
+                allow_unconfigured=True,
             )
-            if connection != self.connection:
-                if self.popup is not None:
-                    raise ValueError("请先关闭正在显示的通知，再更新连接设置。")
+            active = connection if connection.device_token else None
+            if active != self.connection and (self.popup or (self.history and self.history.has_pending_reply())):
+                raise ValueError("请先处理当前通知或回复，再保存连接设置。")
+            if connection != self.saved_connection:
                 save_config(connection)
-                self.connect(connection)
+                self.saved_connection = connection
+            if active != self.connection:
+                self.connect(active)
+            elif not active:
+                self.set_status("通知地址已保存，填写设备令牌后开始接收。")
         except ValueError as error:
             self.error.set(str(error))
             return
@@ -1228,15 +1664,19 @@ class ClassroomWindow:
         self.fill_connection(connection)
         self.switch_page("home")
 
-    def connect(self, connection: ConnectionSettings) -> None:
+    def connect(self, connection: ConnectionSettings | None) -> None:
+        if self.history is not None:
+            self.history.destroy()
+            self.history = None
         previous_thread = self.receiver_thread
         if self.receiver is not None:
             self.receiver.stop()
         self.receiver = None
         self.connection = connection
-        self.connection_label.set(connection.origin)
+        self.history_button.configure(state="normal" if connection else "disabled")
+        self.connection_label.set(connection.origin if connection else "尚未配置通知连接")
         self.switching = True
-        self.set_status("正在连接办公室通知…")
+        self.set_status("正在连接办公室通知…" if connection else "通知地址已保存，填写设备令牌后开始接收。")
 
         def start():
             if self.quitting:
@@ -1244,15 +1684,191 @@ class ClassroomWindow:
             if previous_thread and previous_thread.is_alive():
                 self.root.after(75, start)
                 return
+            self.switching = False
+            if connection is None:
+                return
             LOGGER.info("连接通知服务 %s", connection.origin)
             self.receiver = Receiver(ClassroomApi(connection), PendingReceipt(self.state_dir, connection.origin))
             self.receiver_thread = threading.Thread(
                 target=self.receiver.run, name="classroom-receiver", daemon=True,
             )
             self.receiver_thread.start()
-            self.switching = False
 
         start()
+
+    def open_history(self, message=None):
+        if self.connection is None:
+            return
+        if self.history is None:
+            self.history = HistoryWindow(self, self.connection)
+        self.history.show(message)
+
+    def auto_check_update(self) -> None:
+        if not self.quitting:
+            self.check_update()
+            self.root.after(updater.CHECK_INTERVAL_MS, self.auto_check_update)
+
+    def open_update_settings(self) -> None:
+        self.update_return_page = self.page
+        self.update_address.set(self.update_source)
+        self.update_feedback.set("")
+        self.switch_page("updates")
+
+    def save_update_source(self) -> None:
+        if self.update_helper is not None:
+            self.update_feedback.set("请等待当前重启操作结束后再切换更新源。")
+            return
+        try:
+            url = updater.service_url(self.update_address.get().strip() or updater.MANIFEST_URL).geturl()
+            if url != self.update_source:
+                write_json(UPDATE_CONFIG_FILE, {"manifest_url": url})
+                self.update_source = url
+                self.update_cancel.set()
+                if self.staged_update is not None:
+                    job = self.staged_update[1]
+                    threading.Thread(target=updater.cleanup_job, args=(job,), daemon=True).start()
+                    self.staged_update = None
+                self.update_notice = False
+                self.update_text.set(f"客户端 {updater.VERSION}")
+                self.configure_updates(text="检查更新")
+                if FROZEN:
+                    self.check_update(manual=True)
+        except ValueError:
+            self.update_feedback.set("请填写完整的 HTTP 或 HTTPS 更新清单 URL。")
+            return
+        except OSError:
+            self.update_feedback.set("无法保存更新源，请检查客户端目录的写入权限。")
+            return
+        self.update_address.set(self.update_source)
+        self.update_feedback.set("更新源已保存。")
+
+    def configure_updates(self, **options) -> None:
+        for button in self.update_buttons:
+            button.configure(**options)
+
+    def check_update(self, *, manual=False) -> None:
+        if self.quitting or self.update_busy or self.staged_update is not None:
+            return
+        self.update_busy = True
+        self.update_cancel = cancelled = threading.Event()
+        source = self.update_source
+        self.configure_updates(state="disabled")
+        if manual:
+            self.update_text.set("正在检查并下载更新…")
+
+        def work():
+            staged = None
+            error = None
+            try:
+                staged = updater.download_update(Path(sys.executable).resolve(), cancelled.is_set, source)
+            except updater.REQUEST_ERRORS as failure:
+                if not cancelled.is_set():
+                    LOGGER.info("无法检查或下载更新（%s）。", type(failure).__name__)
+                error = failure
+            with self.update_lock:
+                if not self.quitting:
+                    self.update_events.put((staged, error, manual))
+                    return
+            if staged is not None:
+                updater.cleanup_job(staged[1])
+
+        threading.Thread(target=work, name="classroom-update-check", daemon=True).start()
+
+    def receive_update(self) -> None:
+        try:
+            staged, error, manual = self.update_events.get_nowait()
+        except queue.Empty:
+            return
+        self.update_busy = False
+        self.configure_updates(state="normal")
+        if self.update_cancel.is_set():
+            if staged is not None:
+                threading.Thread(target=updater.cleanup_job, args=(staged[1],), daemon=True).start()
+            self.check_update(manual=True)
+            return
+        self.staged_update = staged
+        if self.staged_update is not None:
+            release, _job = self.staged_update
+            self.update_text.set(f"{release.version} 已下载")
+            self.configure_updates(text="重启更新")
+            self.update_notice = True
+        elif manual and error is not None:
+            self.update_text.set("未能检查或下载，请稍后重试。")
+        elif manual:
+            self.update_text.set(f"{updater.VERSION} 已是最新版本")
+
+    def update_blocked(self) -> bool:
+        return (self.popup is not None or self.startup_busy
+                or (self.history is not None and self.history.has_pending_reply()))
+
+    def update_action(self) -> None:
+        if self.staged_update is None:
+            self.check_update(manual=True)
+            return
+        if self.update_blocked():
+            self.update_text.set("请先处理当前通知或回复。")
+            return
+        release, job = self.staged_update
+        if not messagebox.askokcancel("重启更新", f"更新到 {release.version} 并重启教室通知？",
+                                     detail=release.notes, parent=self.root):
+            return
+        if self.quitting or self.update_blocked() or self.staged_update != (release, job):
+            return
+        try:
+            self.update_helper = updater.start_install(job, Path(sys.executable).resolve(), tray=self.start_in_tray)
+        except OSError as error:
+            LOGGER.info("无法启动更新程序。%s", error)
+            self.update_text.set("无法启动更新程序，请重试。")
+            return
+        self.configure_updates(state="disabled")
+        self.update_text.set("正在准备重启…")
+        deadline = time.monotonic() + 55
+
+        def restart():
+            if self.quitting:
+                return
+            try:
+                if self.update_helper.poll() is not None:
+                    for name in ("armed", "cancel"):
+                        (job / name).unlink(missing_ok=True)
+                    raise OSError("Updater exited before approval")
+                if (job / "armed").exists() and not self.update_blocked() and not (job / "cancel").exists():
+                    (job / "install").touch()
+                    self.installing_update = True
+                    self.close()
+                    return
+                if time.monotonic() >= deadline:
+                    (job / "cancel").touch(exist_ok=True)
+                elif (job / "armed").exists():
+                    self.update_text.set("处理完当前通知或回复后重启。")
+            except OSError as error:
+                LOGGER.info("未能交接更新。%s", error)
+                self.update_text.set("未能开始更新，请重试。")
+                if self.update_helper.poll() is None:
+                    self.root.after(500, restart)
+                    return
+                self.configure_updates(state="normal")
+                self.update_helper = None
+                return
+            self.root.after(100, restart)
+
+        self.root.after(100, restart)
+
+    def show_update_result(self, job: Path, attempts=100) -> None:
+        messages = {
+            "installed": f"已更新到 {updater.VERSION}",
+            "restored": "新版启动失败，已恢复上一版。",
+            "unchanged": "更新未完成，当前版本已重新启动。",
+        }
+        try:
+            result = (job / "result").read_text(encoding="ascii")
+        except OSError:
+            result = ""
+        if result in messages:
+            self.update_text.set(messages[result])
+            threading.Thread(target=updater.cleanup_job, args=(job,), daemon=True).start()
+        elif attempts:
+            self.root.after(200, self.show_update_result, job, attempts - 1)
 
     def receive_events(self) -> None:
         if self.disposed:
@@ -1291,9 +1907,16 @@ class ClassroomWindow:
                     if event == "status":
                         self.set_status(data)
                     else:
-                        self.show_notification(data, receiver, self.popup_position)
+                        self.show_notification(data, receiver, self.popup_settings)
             except queue.Empty:
                 pass
+        if FROZEN and not self.quitting:
+            if self.update_busy:
+                self.receive_update()
+            if self.update_notice and not self.update_blocked():
+                self.update_notice = False
+                if self.root.state() != "normal" and self.tray.added and self.tray.hwnd:
+                    post_message(self.tray.hwnd, self.tray.UPDATE_NOTICE, 0, 0)
         self.root.after(75, self.receive_events)
 
     def tray_bounds(self, bounds):
@@ -1343,7 +1966,7 @@ class ClassroomWindow:
                        float(self.root.attributes("-alpha")), 1, 420, lambda: None)
 
     def show_notification(self, message: dict | None, receiver: Receiver | None,
-                          position: tuple[int, int] | None) -> None:
+                          settings: PopupSettings) -> None:
         if self.preview is not None:
             self.preview.destroy()
         preview = message is None
@@ -1353,7 +1976,7 @@ class ClassroomWindow:
         else:
             self.popup = popup
         popup.withdraw()
-        title = "弹窗位置预览" if preview else "办公室通知"
+        title = "通知弹窗预览" if preview else "办公室通知"
         popup.title(title)
         popup.configure(bg=SURFACE)
         popup.attributes("-topmost", True)
@@ -1369,9 +1992,9 @@ class ClassroomWindow:
         width = min(pixels(590), round((right - left) * .82))
         height = min(pixels(363), round((bottom - top) * .76))
         popup.geometry(f"{width}x{height}+{right - margin - width}+{top + margin}")
-        popup.minsize(min(round(width * .85), pixels(310)), min(round(height * .81), pixels(206)))
+        popup.minsize(min(round(width * .85), pixels(340)), min(round(height * .81), pixels(245)))
 
-        border_width = max(3, pixels(6))
+        border_width = max(1, pixels(settings.border_width))
         border = tk.Canvas(popup, bg=SURFACE, borderwidth=0, highlightthickness=0)
         border.pack(fill="both", expand=True)
         rings = [border.create_rectangle(0, 0, 0, 0, width=1, outline=SURFACE)
@@ -1381,12 +2004,18 @@ class ClassroomWindow:
             for inset, ring in enumerate(rings):
                 border.coords(ring, inset, inset, event.width - 1 - inset, event.height - 1 - inset)
 
-        def pulse_border(progress):
-            wave = (1 - math.cos(2 * math.tau * progress)) / 2
-            strength = .2 + .8 * wave * (1 - .45 * progress)
+        def color_border(strength):
             for inset, ring in enumerate(rings):
-                color = blend_color(SURFACE, "#f6a3ac", strength * (1 - inset / border_width))
+                color = blend_color(SURFACE, ALERT_RED, strength * (1 - inset / border_width))
                 border.itemconfigure(ring, outline=color)
+
+        def flash_border(remaining):
+            def next_flash():
+                if remaining > 1:
+                    flash_border(remaining - 1)
+
+            border_motion.play(FLASH_DURATION_MS, color_border, next_flash,
+                               easing=lambda progress: (1 - math.cos(math.tau * progress)) / 2, fps=30)
 
         border.bind("<Configure>", fit_border)
         viewport = tk.Frame(border, bg=SURFACE)
@@ -1404,17 +2033,29 @@ class ClassroomWindow:
 
         header = tk.Frame(panel, bg=SURFACE, padx=pixels(21))
         header.pack(fill="x", pady=(pixels(14), pixels(10)))
-        tk.Label(header, text=title, font=face(22, "bold"), fg=INK, bg=SURFACE).pack(anchor="w")
-        if message is None:
-            subtitle = "拖动窗口标题栏来调整位置"
+        meta = tk.Frame(header, bg=SURFACE)
+        meta.pack(fill="x")
+        tk.Label(meta, text="发送人", font=face(13, "bold"), fg=BLUE, bg=SURFACE).pack(side="left")
+        if preview:
+            sender_name = "示例老师"
+            sent_at = "位置预览"
             body = "移到合适的位置后，点击「使用此位置」回填坐标。"
         else:
-            sent_at = datetime.fromtimestamp(message["createdAt"] / 1000).strftime("%Y-%m-%d %H:%M")
-            subtitle = f'{message["senderName"]}  ·  {sent_at}'
+            sender_name = message["senderName"]
+            sent_at = message_time(message)
             body = message["body"]
-        tk.Label(header, text=subtitle, font=face(13), fg=MUTED,
-                 bg=SURFACE, wraplength=width - 2 * (pixels(21) + border_width),
-                 justify="left").pack(anchor="w", pady=(pixels(4), 0))
+        tk.Label(meta, text=sent_at, font=face(13), fg=MUTED, bg=SURFACE).pack(side="right")
+        sender_font = tkfont.Font(popup, family=FONT, size=-pixels(27), weight="bold")
+        sender = tk.Label(header, text=sender_name, font=sender_font, fg=INK, bg=SURFACE, justify="left")
+        sender.pack(anchor="w", pady=(pixels(3), 0))
+        sender_width = sender_font.measure(sender_name)
+
+        def fit_sender(event):
+            available = max(1, event.width - 2 * pixels(21))
+            sender_font.configure(size=-pixels(18 if sender_width > 2 * available else 27))
+            sender.configure(wraplength=available)
+
+        header.bind("<Configure>", fit_sender)
 
         footer = tk.Frame(panel, bg=SURFACE, padx=pixels(21))
         footer.pack(side="bottom", fill="x", pady=(pixels(9), pixels(10)))
@@ -1445,6 +2086,10 @@ class ClassroomWindow:
                 apply_preview.configure(state="normal")
             else:
                 popup.after_idle(mark_shown)
+            if motion_enabled():
+                flash_border(settings.flash_count)
+            else:
+                color_border(1.0)
 
         def finish_close():
             popup.destroy()
@@ -1456,7 +2101,7 @@ class ClassroomWindow:
             work_left, work_top, work_right, work_bottom = primary_work_area(self.root)
             self.position_x.set(max(0, min(x, work_right - outer_width) - work_left))
             self.position_y.set(max(0, min(y, work_bottom - outer_height) - work_top))
-            self.position_feedback.set("坐标已填写，点击「保存位置」应用。")
+            self.popup_feedback.set("坐标已填写，点击「保存设置」应用。")
             dismiss()
 
         def dismiss(_event=None):
@@ -1494,6 +2139,16 @@ class ClassroomWindow:
             apply_preview = self.action(footer, "使用此位置", use_preview_position)
             apply_preview.configure(state="disabled")
             apply_preview.pack(side="right", padx=(0, pixels(8)))
+        else:
+            def reply():
+                dismiss()
+                self.open_history(message)
+
+            reply_button = tk.Button(footer, text="回复老师", command=reply, font=face(14, "bold"),
+                                     bg=BACKGROUND, fg=INK, activebackground=PALE, relief="flat",
+                                     padx=pixels(12), pady=pixels(5),
+                                     highlightthickness=max(1, pixels(1)), highlightcolor=BLUE)
+            reply_button.pack(side="right", padx=(0, pixels(8)))
 
         popup.bind("<Escape>", dismiss)
         popup.bind("<Destroy>", cancel_popup_animations, add="+")
@@ -1502,6 +2157,7 @@ class ClassroomWindow:
         popup.update_idletasks()
         freeze_layout()
         _, _, outer_width, outer_height = window_bounds(popup)
+        position = settings.position
         if position is None:
             x, y = right - margin - outer_width, top + margin
         else:
@@ -1515,7 +2171,6 @@ class ClassroomWindow:
         popup.lift()
         button.focus_set()
         animate_window(popup, motion, start, end, 0, 1, 420, finish_open)
-        border_motion.play(1120, pulse_border, easing=lambda progress: progress, fps=30)
 
     def close(self) -> None:
         if self.quitting:
@@ -1535,9 +2190,29 @@ class ClassroomWindow:
         if self.disposed:
             return
         self.disposed = True
+        with self.update_lock:
+            self.quitting = True
+            self.update_cancel.set()
+            staged = self.staged_update
+            if self.update_busy:
+                try:
+                    staged, _error, _manual = self.update_events.get_nowait()
+                except queue.Empty:
+                    pass
+        if staged is not None and not self.installing_update:
+            job = staged[1]
+            if self.update_helper is None or self.update_helper.poll() is not None:
+                updater.cleanup_job(job)
+            else:
+                try:
+                    (job / "cancel").touch(exist_ok=True)
+                except OSError as error:
+                    LOGGER.info("未能取消更新交接。%s", error)
         self.window_animation.cancel()
         self.page_animation.cancel()
         self.status_animation.cancel()
+        if self.history is not None:
+            self.history.destroy()
         if self.receiver is not None:
             self.receiver.stop()
         if self.tray is not None:
@@ -1552,7 +2227,23 @@ def blend_color(start: str, end: str, step: float) -> str:
 
 
 def main() -> None:
-    start_in_tray = "--tray" in sys.argv[1:]
+    arguments = sys.argv[1:]
+    start_in_tray = "--tray" in arguments
+    arguments = [value for value in arguments if value != "--tray"]
+    update_job = None
+    update_probe = False
+    if FROZEN and arguments:
+        if len(arguments) == 3 and arguments[0] == "--apply-update" and arguments[2].isdecimal():
+            updater.apply_update(Path(arguments[1]), int(arguments[2]), tray=start_in_tray)
+            return
+        update_probe = arguments[0] == "--update-ready"
+        if update_probe or arguments[0] == "--update-result":
+            if (len(arguments) != (3 if update_probe else 2)
+                    or update_probe and arguments[2] != str(updater.BUILD)):
+                return
+            update_job = Path(arguments[1])
+            if not updater.valid_job(update_job, Path(sys.executable).resolve()):
+                return
     enable_dpi_awareness()
     root = tk.Tk()
     root.withdraw()
@@ -1574,13 +2265,17 @@ def main() -> None:
         instance_lock = lock_instance(state_dir)
     except OSError:
         LOGGER.info("接收端已经运行，或本地状态目录不可写。")
-        if not start_in_tray:
+        if not start_in_tray and not update_probe:
             messagebox.showerror("教室通知", "接收端已经运行，或本地状态目录不可写。", parent=root)
         root.destroy()
         return
 
     with instance_lock:
         window = ClassroomWindow(root, state_dir, start_in_tray=start_in_tray)
+        if update_job is not None:
+            if update_probe:
+                root.after(500, (update_job / "ready").touch)
+            root.after(750, window.show_update_result, update_job)
         try:
             root.mainloop()
         except KeyboardInterrupt:

@@ -5,6 +5,8 @@ __pycache__/
 .env*
 /classroom/config.json
 /classroom/config.json.tmp
+/classroom/update-source.json
+/classroom/update-source.json.tmp
 /dist/
 /worker/wrangler.jsonc
 /worker/teacher-*.sql

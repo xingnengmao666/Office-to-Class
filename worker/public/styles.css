@@ -89,7 +89,7 @@ body {
 .brand { font-weight: 650; white-space: nowrap; }
 .account { min-width: 0; justify-content: flex-end; color: var(--muted); font-size: .875rem; }
 #account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#admin-nav { display: flex; align-items: center; gap: .25rem; }
+#workspace-nav { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem; }
 .nav-button { padding-inline: .8rem; color: var(--muted); background: transparent; }
 .nav-button[aria-current="page"] { color: var(--text); background: var(--secondary-hover); }
 .nav-button:not(:disabled):hover { color: var(--text); background: var(--secondary-hover); }
@@ -232,12 +232,28 @@ button:not(:disabled):active { transform: scale(.96); }
 .teacher-state { color: var(--muted); font-size: .8rem; }
 .teacher-state[data-active="true"] { color: var(--success); }
 
+.replies-card > .status { margin-top: .9rem; }
+.replies-card > .status:empty { display: none; }
+.reply-list { list-style: none; margin: 1rem 0 0; padding: 0; }
+.reply-row { padding-block: 1rem; border-top: 1px solid var(--border); }
+.reply-row time, .reply-row summary { color: var(--muted); font-size: .875rem; }
+.reply-body { margin: .35rem 0 .7rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reply-original { padding-inline-start: .8rem; border-inline-start: 2px solid var(--border); }
+.reply-original summary { cursor: pointer; width: fit-content; max-width: 100%; }
+.reply-original .reply-body { color: var(--muted); }
+
+@media (max-width: 48rem) {
+  .account { flex-wrap: wrap; }
+  #workspace-nav { justify-content: flex-end; order: 1; flex-basis: 100%; }
+}
+
 @media (max-width: 33rem) {
   .layout, .toolbar-inner { width: calc(100% - 2rem); }
   .actions { flex-direction: column; align-items: stretch; }
   .toolbar-inner { flex-wrap: wrap; padding-block: .45rem; }
-  .account:has(#admin-nav:not([hidden])) { flex: 1 0 100%; justify-content: flex-end; flex-wrap: wrap; }
-  #admin-nav { margin-inline-end: auto; }
+  .account { flex: 1 0 100%; }
+  #account-name { margin-inline-end: auto; }
+  #workspace-nav { justify-content: flex-start; }
   .nav-button { padding-inline: .5rem; }
   .teacher-fields { grid-template-columns: 1fr; }
   .admin-heading { flex-wrap: wrap; }

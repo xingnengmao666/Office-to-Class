@@ -4,9 +4,9 @@ const SESSION_COOKIE = "__Host-office_session";
 const SESSION_SECONDS = 8 * 60 * 60;
 const REMEMBER_SECONDS = 30 * 24 * 60 * 60;
 const DELIVERY_WINDOW_MS = 2 * 60 * 60 * 1000;
-const MESSAGE_RETENTION_MS = 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 8192;
 const MAX_MESSAGE_LENGTH = 500;
+const PAGE_SIZE = 20;
 
 const USERNAME = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 const RECEIVER_TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -282,9 +282,7 @@ async function logout(request, env) {
   return signedOut();
 }
 
-async function sendMessage(request, env) {
-  const teacher = await requireTeacher(request, env);
-  const input = await readJson(request);
+function validateMessage(input) {
   if (typeof input.requestId !== "string" || !REQUEST_ID.test(input.requestId)) {
     throw new HttpError(400, "invalid_request_id");
   }
@@ -294,6 +292,13 @@ async function sendMessage(request, env) {
       || /[\ud800-\udfff]/u.test(body)) {
     throw new HttpError(400, "invalid_message");
   }
+  return body;
+}
+
+async function sendMessage(request, env) {
+  const teacher = await requireTeacher(request, env);
+  const input = await readJson(request);
+  const body = validateMessage(input);
 
   const inserted = await env.DB.prepare(
     "INSERT INTO messages (teacher_username, sender_name, body, request_id, created_at) " +
@@ -323,6 +328,73 @@ function requireReceiver(request, env) {
   if (!RECEIVER_TOKEN.test(token) || !equalSecrets(token, secret)) {
     throw new HttpError(401, "receiver_unauthorized");
   }
+}
+
+function positiveId(value) {
+  const id = Number(value);
+  if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(id)) {
+    throw new HttpError(400, "invalid_message_id");
+  }
+  return id;
+}
+
+function beforeId(url) {
+  const before = url.searchParams.get("before");
+  return before === null ? Number.MAX_SAFE_INTEGER + 1 : positiveId(before);
+}
+
+async function page(statement) {
+  const { results } = await statement.all();
+  const items = results.slice(0, PAGE_SIZE);
+  return json({ items, nextBefore: results.length > PAGE_SIZE ? items.at(-1).id : null });
+}
+
+async function messageHistory(request, env, url) {
+  requireReceiver(request, env);
+  return page(env.DB.prepare(
+    "SELECT id, sender_name AS senderName, body, created_at AS createdAt " +
+    "FROM messages WHERE id < ? ORDER BY id DESC LIMIT ?",
+  ).bind(beforeId(url), PAGE_SIZE + 1));
+}
+
+async function classroomReplies(request, env, url) {
+  requireReceiver(request, env);
+  return page(env.DB.prepare(
+    "SELECT id, body, created_at AS createdAt FROM replies " +
+    "WHERE message_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+  ).bind(positiveId(url.searchParams.get("id")), beforeId(url), PAGE_SIZE + 1));
+}
+
+async function sendReply(request, env) {
+  requireReceiver(request, env);
+  const input = await readJson(request);
+  const body = validateMessage(input);
+  if (!Number.isSafeInteger(input.id) || input.id < 1) {
+    throw new HttpError(400, "invalid_message_id");
+  }
+  const reply = await env.DB.prepare(
+    "INSERT INTO replies (message_id, body, request_id, created_at) " +
+    "SELECT id, ?, ?, ? FROM messages WHERE id = ? " +
+    "ON CONFLICT(message_id, request_id) DO NOTHING RETURNING id",
+  ).bind(body, input.requestId, Date.now(), input.id).first();
+  if (reply) return empty();
+
+  const previous = await env.DB.prepare(
+    "SELECT body FROM replies WHERE message_id = ? AND request_id = ?",
+  ).bind(input.id, input.requestId).first();
+  if (!previous) throw new HttpError(404, "message_not_found");
+  if (previous.body !== body) throw new HttpError(409, "request_conflict");
+  return empty();
+}
+
+async function teacherReplies(request, env, url) {
+  const teacher = await requireTeacher(request, env);
+  return page(env.DB.prepare(
+    "SELECT r.id, r.body, r.created_at AS createdAt, m.body AS messageBody, " +
+    "m.created_at AS messageCreatedAt FROM replies AS r " +
+    "JOIN messages AS m ON m.id = r.message_id " +
+    "WHERE m.teacher_username = ? AND r.id < ? ORDER BY r.id DESC LIMIT ?",
+  ).bind(teacher.id, beforeId(url), PAGE_SIZE + 1));
 }
 
 async function nextMessage(request, env) {
@@ -366,6 +438,8 @@ export default {
         case "POST /api/messages":
           requireSameOrigin(request, url);
           return await sendMessage(request, env);
+        case "GET /api/replies":
+          return await teacherReplies(request, env, url);
         case "GET /api/admin/teachers":
           return await listTeachers(request, env);
         case "POST /api/admin/teachers":
@@ -376,6 +450,12 @@ export default {
           return await nextMessage(request, env);
         case "POST /api/receiver/ack":
           return await acknowledgeMessage(request, env);
+        case "GET /api/receiver/history":
+          return await messageHistory(request, env, url);
+        case "GET /api/receiver/replies":
+          return await classroomReplies(request, env, url);
+        case "POST /api/receiver/replies":
+          return await sendReply(request, env);
         default:
           return json({ error: "not_found" }, 404);
       }
@@ -389,10 +469,6 @@ export default {
   },
 
   async scheduled(controller, env) {
-    const now = controller.scheduledTime;
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now),
-      env.DB.prepare("DELETE FROM messages WHERE created_at <= ?").bind(now - MESSAGE_RETENTION_MS),
-    ]);
+    await env.DB.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(controller.scheduledTime).run();
   },
 };
