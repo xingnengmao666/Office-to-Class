@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from base64 import b64encode
+from base64 import b64encode, urlsafe_b64decode
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import logging
 import math
@@ -17,15 +20,17 @@ import os
 from pathlib import Path
 import queue
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -38,6 +43,15 @@ REQUEST_TIMEOUT = 12
 MAX_BACKOFF = 60
 ACCESS_RETRY_SECONDS = 120
 MAX_MESSAGE_LENGTH = 500
+MAX_FILE_BYTES = 20 * 1024 * 1024
+FILE_CHUNK_BYTES = 512 * 1024
+FILE_READ_BYTES = 64 * 1024
+FILE_NAME_LIMIT = 180
+FILE_CHANNEL_REGISTER_SECONDS = 30
+FILE_ID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
+FILE_SHA256 = re.compile(r"[a-f0-9]{64}")
+PRIVATE_NETWORKS = tuple(ipaddress.ip_network(value)
+                         for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 FROZEN = getattr(sys, "frozen", False)
 RESOURCE_DIR = Path(__file__).resolve().parent
 APP_DIR = Path(sys.executable).resolve().parent if FROZEN else RESOURCE_DIR
@@ -756,6 +770,7 @@ def message_time(message):
 
 class ClassroomApi:
     def __init__(self, settings: ConnectionSettings):
+        self.settings = settings
         self.origin = settings.origin
         self.headers = {
             "Authorization": f"Bearer {settings.device_token}",
@@ -823,6 +838,319 @@ class ClassroomApi:
         if self.request("replies", {"id": message_id, "body": body, "requestId": request_id}) is not None:
             raise ValueError("Invalid reply response")
 
+    def file_channel(self) -> dict | None:
+        data = self.request("file-channel")
+        if data is None:
+            return None
+        if (not isinstance(data, dict)
+                or not FILE_ID.fullmatch(str(data.get("id", "")))
+                or not FILE_SHA256.fullmatch(str(data.get("token", "")))
+                or type(data.get("expiresAt")) is not int):
+            raise ValueError("Invalid file channel response")
+        origin = updater.service_url(data.get("origin", self.origin))
+        if origin.path not in {"", "/"} or origin.query:
+            raise ValueError("Invalid teacher page origin")
+        data["origin"] = f"{origin.scheme}://{origin.netloc}"
+        return data
+
+    def register_file_channel(self, channel_id: str, token: str, addresses: list[str], port: int) -> None:
+        result = self.request("file-channel", {
+            "id": channel_id,
+            "token": token,
+            "addresses": addresses,
+            "port": port,
+        })
+        if result is not None:
+            raise ValueError("Invalid file channel acknowledgment")
+
+    def next_file(self) -> dict | None:
+        data = self.request("files/next")
+        if data is None:
+            return None
+        if (not isinstance(data, dict)
+                or not FILE_ID.fullmatch(str(data.get("id", "")))
+                or not isinstance(data.get("name"), str)
+                or type(data.get("size")) is not int
+                or not 0 <= data.get("size", -1) <= MAX_FILE_BYTES
+                or not FILE_SHA256.fullmatch(str(data.get("sha256", "")))
+                or type(data.get("chunkSize")) is not int
+                or data["chunkSize"] != FILE_CHUNK_BYTES
+                or type(data.get("chunkCount")) is not int
+                or data["chunkCount"] != math.ceil(data["size"] / FILE_CHUNK_BYTES)):
+            raise ValueError("Invalid file response")
+        return data
+
+    def download_file_chunk(self, transfer_id: str, index: int, expected_size: int, on_bytes) -> bytes:
+        endpoint = f"files/chunk?{urlencode({'id': transfer_id, 'index': index})}"
+        request = Request(self.origin + "/api/receiver/" + endpoint, headers=self.headers)
+        try:
+            response = self.opener.open(request, timeout=60)
+        except HTTPError as error:
+            with error:
+                rejected = explain_http_error(error)
+            raise rejected from None
+
+        with response:
+            if response.status != 200 or response.headers.get_content_type() != "application/octet-stream":
+                raise ValueError("Unexpected file chunk response")
+            body = bytearray()
+            while chunk := response.read1(min(FILE_READ_BYTES, expected_size + 1 - len(body))):
+                body.extend(chunk)
+                if len(body) > expected_size:
+                    raise ValueError("File chunk exceeds its declared size")
+                on_bytes(len(body))
+            if len(body) != expected_size:
+                raise ValueError("File chunk has an unexpected size")
+            return bytes(body)
+
+    def acknowledge_file(self, transfer_id: str) -> None:
+        if self.request("files/ack", {"id": transfer_id}) is not None:
+            raise ValueError("Invalid file acknowledgment")
+
+
+def safe_received_name(value: str) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", Path(value).name).strip(" .")
+    return (name[:FILE_NAME_LIMIT] or "received-file")
+
+
+class ReceivedFiles:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.receipts = directory / ".received"
+        self.lock = threading.Lock()
+
+    def existing(self, transfer_id: str) -> Path | None:
+        try:
+            receipt = json.loads((self.receipts / f"{transfer_id}.json").read_text(encoding="utf-8"))
+            path = self.directory / receipt["file"]
+            return path if path.is_file() and path.parent == self.directory else None
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+
+    def save(self, transfer_id: str, name: str, content: bytes | bytearray, expected_size: int,
+             expected_sha256: str) -> Path:
+        if not re.fullmatch(r"[a-f0-9-]{36}", transfer_id):
+            raise ValueError("Invalid file transfer ID")
+        if (not isinstance(expected_size, int) or not 0 <= expected_size <= MAX_FILE_BYTES
+                or len(content) != expected_size
+                or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256)
+                or not hmac.compare_digest(hashlib.sha256(content).hexdigest(), expected_sha256)):
+            raise ValueError("Received file failed its size or checksum check")
+
+        with self.lock:
+            if previous := self.existing(transfer_id):
+                return previous
+            self.directory.mkdir(parents=True, exist_ok=True)
+            self.receipts.mkdir(parents=True, exist_ok=True)
+            filename = safe_received_name(name)
+            prefix = time.strftime("%Y%m%d-%H%M%S")
+            target = self.directory / f"{prefix}_{transfer_id[:8]}_{filename}"
+            counter = 1
+            while target.exists():
+                target = self.directory / f"{prefix}_{transfer_id[:8]}_{counter}_{filename}"
+                counter += 1
+            with tempfile.NamedTemporaryFile(dir=self.directory, prefix=f".{transfer_id}.", delete=False) as file:
+                temporary = Path(file.name)
+                file.write(content)
+                file.flush()
+                os.fsync(file.fileno())
+            try:
+                temporary.replace(target)
+                write_json(self.receipts / f"{transfer_id}.json", {"file": target.name})
+            finally:
+                temporary.unlink(missing_ok=True)
+            return target
+
+
+def local_private_addresses() -> list[str]:
+    found = set()
+    preferred = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+            route.connect(("1.1.1.1", 443))
+            preferred = route.getsockname()[0]
+            found.add(preferred)
+    except OSError:
+        pass
+    try:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_STREAM):
+            found.add(item[4][0])
+    except OSError:
+        pass
+    return sorted(
+        (address for address in found if any(ipaddress.ip_address(address) in network
+                                             for network in PRIVATE_NETWORKS)),
+        key=lambda address: (address != preferred, int(ipaddress.ip_address(address))),
+    )[:16]
+
+
+@dataclass(frozen=True)
+class IncomingFile:
+    id: str
+    name: str
+    sender: str
+    size: int
+    via: str
+
+
+@dataclass(frozen=True)
+class FileProgress:
+    file: IncomingFile
+    transferred: int
+    state: str
+    path: Path | None = None
+
+
+class LocalFileUploadServer:
+    def __init__(self, channel: dict, origin: str, received: ReceivedFiles, on_progress):
+        self.channel_id = channel["id"]
+        self.token = channel["token"]
+        self.expires_at = channel["expiresAt"]
+        self.origin = origin
+        self.received = received
+        self.on_progress = on_progress
+        self.upload_slots = threading.BoundedSemaphore(2)
+        self.server = self.make_server()
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, name="classroom-file-api", daemon=True)
+        self.thread.start()
+
+    def make_server(self):
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+            timeout = 20
+
+            def log_message(self, format_string, *arguments):
+                return
+
+            def origin_allowed(self):
+                return self.headers.get("Origin") == owner.origin
+
+            def cors_headers(self):
+                self.send_header("Access-Control-Allow-Origin", owner.origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                if self.headers.get("Access-Control-Request-Private-Network") == "true":
+                    self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Access-Control-Max-Age", "300")
+                self.send_header("Vary", "Origin")
+
+            def send_json(self, status: int, payload: dict):
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                if self.origin_allowed():
+                    self.cors_headers()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_OPTIONS(self):
+                if urlsplit(self.path).path not in {"/probe", "/upload"} or not self.origin_allowed():
+                    self.send_error(403)
+                    return
+                self.send_response(204)
+                self.cors_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                url = urlsplit(self.path)
+                nonce = parse_qs(url.query).get("nonce", [""])[0]
+                if (url.path != "/probe" or not self.origin_allowed()
+                        or not FILE_ID.fullmatch(nonce) or time.time() * 1000 >= owner.expires_at):
+                    self.send_json(403, {"error": "invalid_probe"})
+                    return
+                self.send_json(200, {"proof": owner.sign("probe:" + nonce)})
+
+            def do_POST(self):
+                if self.path != "/upload":
+                    self.send_json(404, {"error": "not_found"})
+                    return
+                if not self.origin_allowed():
+                    self.send_error(403)
+                    return
+                try:
+                    metadata = owner.upload_metadata(self.headers.get("Authorization", ""))
+                except (ValueError, TypeError):
+                    self.send_json(401, {"error": "file_channel_expired"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "-1"))
+                except ValueError:
+                    length = -1
+                if (metadata["size"] != length
+                        or self.headers.get_content_type() != "application/octet-stream"):
+                    self.send_json(400, {"error": "invalid_file"})
+                    return
+                if not owner.upload_slots.acquire(blocking=False):
+                    self.send_json(503, {"error": "receiver_busy"})
+                    return
+                try:
+                    self.receive_upload(metadata)
+                finally:
+                    owner.upload_slots.release()
+
+            def receive_upload(self, metadata):
+                transfer = IncomingFile(metadata["id"], metadata["name"], metadata["senderName"],
+                                        metadata["size"], "内网直传")
+                if path := owner.received.existing(transfer.id):
+                    self.send_json(201, {"ok": True, "name": path.name})
+                    return
+                content = bytearray()
+                owner.on_progress(FileProgress(transfer, 0, "receiving"))
+                try:
+                    while len(content) < transfer.size:
+                        chunk = self.rfile.read1(min(FILE_READ_BYTES, transfer.size - len(content)))
+                        if not chunk:
+                            raise ValueError("LAN upload ended early")
+                        content.extend(chunk)
+                        owner.on_progress(FileProgress(transfer, len(content), "receiving"))
+                    path = owner.received.save(transfer.id, transfer.name, content,
+                                               transfer.size, metadata["sha256"])
+                except (OSError, ValueError) as error:
+                    LOGGER.info("内网文件未能保存（%s）。", type(error).__name__)
+                    owner.on_progress(FileProgress(transfer, len(content), "failed"))
+                    self.send_json(400, {"error": "file_rejected"})
+                    return
+                owner.on_progress(FileProgress(transfer, transfer.size, "saved", path))
+                self.send_json(201, {"ok": True, "name": path.name})
+
+        server = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+        server.daemon_threads = True
+        return server
+
+    def sign(self, value: str) -> str:
+        return hmac.new(self.token.encode("ascii"), value.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def upload_metadata(self, authorization: str) -> dict:
+        match = re.fullmatch(r"OTC ([A-Za-z0-9_-]{1,2048})\.([a-f0-9]{64})", authorization)
+        if not match or not hmac.compare_digest(self.sign("upload:" + match[1]), match[2]):
+            raise ValueError("Invalid upload ticket")
+        payload = match[1]
+        data = json.loads(urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        if (not isinstance(data, dict) or data.get("origin") != self.origin
+                or type(data.get("expiresAt")) is not int
+                or time.time() * 1000 >= min(data["expiresAt"], self.expires_at)
+                or not FILE_ID.fullmatch(str(data.get("id", "")))
+                or not FILE_SHA256.fullmatch(str(data.get("sha256", "")))
+                or type(data.get("size")) is not int or not 0 <= data["size"] <= MAX_FILE_BYTES
+                or not isinstance(data.get("name"), str) or not 1 <= len(data["name"]) <= FILE_NAME_LIMIT
+                or not isinstance(data.get("senderName"), str) or not data["senderName"]):
+            raise ValueError("Invalid upload metadata")
+        return data
+
+    def renew(self, expires_at: int) -> None:
+        self.expires_at = expires_at
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
 
 class PendingReceipt:
     def __init__(self, state_dir: Path, origin: str):
@@ -857,10 +1185,15 @@ class ReceiverStopped(Exception):
 class Receiver:
     def __init__(self, api: ClassroomApi, receipt: PendingReceipt):
         self.api = api
+        self.file_api = ClassroomApi(api.settings)
         self.receipt = receipt
+        self.received_files = ReceivedFiles(APP_DIR / "received_files")
         self.events = queue.Queue()
         self.popup_actions = queue.Queue()
         self.stopped = threading.Event()
+        self.file_thread = None
+        self.file_server = None
+        self.file_channel_registration = 0.0
 
     def status(self, text: str) -> None:
         self.events.put(("status", text))
@@ -889,7 +1222,87 @@ class Receiver:
         self.receipt.clear()
         LOGGER.info("服务端已确认通知 #%d 的显示回执。", message_id)
 
+    def update_file_channel(self) -> None:
+        channel = self.file_api.file_channel()
+        if channel is None:
+            if self.file_server is not None:
+                self.file_server.close()
+                self.file_server = None
+            return
+
+        if self.file_server is None or self.file_server.channel_id != channel["id"]:
+            if self.file_server is not None:
+                self.file_server.close()
+            self.file_server = LocalFileUploadServer(
+                channel, channel["origin"], self.received_files, self.report_file_progress,
+            )
+            self.file_channel_registration = 0.0
+            LOGGER.info("已开启临时内网文件通道，监听端口 %d。", self.file_server.port)
+
+        self.file_server.renew(channel["expiresAt"])
+        if time.monotonic() >= self.file_channel_registration:
+            self.file_api.register_file_channel(
+                channel["id"], channel["token"], local_private_addresses(), self.file_server.port,
+            )
+            self.file_channel_registration = time.monotonic() + FILE_CHANNEL_REGISTER_SECONDS
+
+    def report_file_progress(self, progress: FileProgress) -> None:
+        if not self.stopped.is_set():
+            self.events.put(("file-progress", progress))
+
+    def receive_file(self, metadata: dict) -> None:
+        sender = metadata.get("senderName")
+        transfer = IncomingFile(metadata["id"], metadata["name"],
+                                sender if isinstance(sender, str) and sender else "未知老师",
+                                metadata["size"], "云端中转")
+        if self.received_files.existing(transfer.id) is not None:
+            self.file_api.acknowledge_file(transfer.id)
+            return
+
+        content = bytearray()
+        self.report_file_progress(FileProgress(transfer, 0, "receiving"))
+
+        def on_bytes(count):
+            self.report_file_progress(FileProgress(transfer, len(content) + count, "receiving"))
+
+        try:
+            for index in range(metadata["chunkCount"]):
+                if self.stopped.is_set():
+                    return
+                size = min(FILE_CHUNK_BYTES, transfer.size - len(content))
+                content.extend(self.file_api.download_file_chunk(transfer.id, index, size, on_bytes))
+            path = self.received_files.save(transfer.id, transfer.name, content, transfer.size, metadata["sha256"])
+        except (RequestRejected, OSError, ValueError):
+            self.report_file_progress(FileProgress(transfer, len(content), "retrying"))
+            raise
+        self.report_file_progress(FileProgress(transfer, transfer.size, "saved", path))
+        LOGGER.info("已收到文件并保存到 %s。", path)
+        self.file_api.acknowledge_file(transfer.id)
+
+    def run_file_service(self) -> None:
+        try:
+            while not self.stopped.is_set():
+                try:
+                    self.update_file_channel()
+                except (RequestRejected, OSError, ValueError) as error:
+                    LOGGER.info("内网文件通道暂不可用（%s）。", type(error).__name__)
+                try:
+                    transfer = self.file_api.next_file()
+                    if transfer is not None:
+                        self.receive_file(transfer)
+                except (RequestRejected, OSError, ValueError) as error:
+                    LOGGER.info("文件接收暂不可用（%s）。", type(error).__name__)
+                self.stopped.wait(POLL_SECONDS)
+        finally:
+            if self.file_server is not None:
+                self.file_server.close()
+                self.file_server = None
+
     def run(self) -> None:
+        self.file_thread = threading.Thread(
+            target=self.run_file_service, name="classroom-file-receiver", daemon=True,
+        )
+        self.file_thread.start()
         try:
             pending = self.retry(self.receipt.load, "无法读取本地回执，正在重试…")
             if pending is not None:
@@ -1198,6 +1611,77 @@ class HistoryWindow:
                 or any(draft.strip() for message_id, draft in self.drafts.items() if message_id != current_id))
 
 
+def file_size_text(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+class FileReceiptWindow:
+    def __init__(self, owner, file: IncomingFile, dismiss, offset: int):
+        self.window = window = tk.Toplevel(owner.root)
+        window.withdraw()
+        window.title("教室文件接收")
+        window.attributes("-topmost", True)
+        window.attributes("-toolwindow", True)
+        window.resizable(False, False)
+        window.configure(bg=SURFACE)
+        window.protocol("WM_DELETE_WINDOW", dismiss)
+        window.bind("<Escape>", dismiss)
+
+        pixels = owner.pixels
+        panel = tk.Frame(window, bg=SURFACE, padx=pixels(20), pady=pixels(16))
+        panel.pack(fill="both", expand=True)
+        self.heading = tk.Label(panel, text="正在接收文件", bg=SURFACE, fg=INK,
+                                font=owner.fonts["title"])
+        self.heading.pack(anchor="w")
+        tk.Label(panel, text=file.name, bg=SURFACE, fg=INK, font=owner.fonts["body"],
+                 wraplength=pixels(355), justify="left").pack(anchor="w", pady=(pixels(8), 0))
+        self.sender = tk.Label(panel, bg=SURFACE, fg=MUTED, font=owner.fonts["small"],
+                               wraplength=pixels(355), justify="left")
+        self.sender.pack(anchor="w", pady=(pixels(3), pixels(12)))
+        self.bar = ttk.Progressbar(panel, orient="horizontal", maximum=100)
+        self.bar.pack(fill="x")
+        self.detail = tk.Label(panel, bg=SURFACE, fg=MUTED, font=owner.fonts["small"])
+        self.detail.pack(anchor="w", pady=(pixels(4), pixels(12)))
+        actions = tk.Frame(panel, bg=SURFACE)
+        actions.pack(fill="x")
+        owner.action(actions, "关闭", dismiss).pack(side="right")
+        self.folder = owner.action(actions, "打开收件文件夹", owner.open_received_files, primary=True)
+        self.folder.pack(side="right", padx=(0, pixels(8)))
+        self.folder.configure(state="disabled")
+
+        window.update_idletasks()
+        left, top, right, bottom = primary_work_area(owner.root)
+        width, height = max(pixels(400), window.winfo_reqwidth()), window.winfo_reqheight()
+        x = max(left, right - width - pixels(22 + offset))
+        y = max(top, bottom - height - pixels(58 + offset))
+        window.geometry(f"{width}x{height}+{x}+{y}")
+        window.deiconify()
+        window.lift()
+
+    def update(self, progress: FileProgress) -> None:
+        file = progress.file
+        percent = (100 if progress.state == "saved" else
+                   min(100, progress.transferred * 100 // file.size) if file.size else 0)
+        headings = {
+            "receiving": "正在接收文件",
+            "saved": "已收到文件",
+            "retrying": "下载中断，正在重试",
+            "failed": "内网接收中断",
+        }
+        self.heading.configure(text=headings[progress.state])
+        self.sender.configure(text=f"发送人  {file.sender}   ·   {file.via}")
+        self.bar.configure(value=percent)
+        detail = f"{file_size_text(progress.transferred)} / {file_size_text(file.size)}  ·  {percent}%"
+        if progress.state == "saved":
+            detail += "  ·  已校验并保存"
+            self.folder.configure(state="normal")
+        self.detail.configure(text=detail)
+
+
 class ClassroomWindow:
     def __init__(self, root: tk.Tk, state_dir: Path, *, start_in_tray: bool):
         self.root = root
@@ -1215,6 +1699,9 @@ class ClassroomWindow:
         self.preview = None
         self.history = None
         self.dismiss_popup = None
+        self.file_windows = {}
+        self.dismissed_files = set()
+        self.active_files = set()
         self.visible = True
         self.quitting = False
         self.disposed = False
@@ -1371,9 +1858,13 @@ class ClassroomWindow:
         self.status_label = tk.Label(details, textvariable=self.status, font=self.fonts["body"], fg=INK,
                                      bg=BACKGROUND, wraplength=self.pixels(415), justify="left")
         self.status_label.pack(anchor="w", pady=(self.pixels(5), 0))
-        self.history_button = self.action(card, "通知历史", self.open_history, primary=True)
+        history_actions = tk.Frame(card, bg=SURFACE)
+        history_actions.pack(anchor="w", pady=(self.pixels(14), 0))
+        self.history_button = self.action(history_actions, "通知历史", self.open_history, primary=True)
         self.history_button.configure(state="disabled")
-        self.history_button.pack(anchor="w", pady=(self.pixels(14), 0))
+        self.history_button.pack(side="left")
+        self.file_folder_button = self.action(history_actions, "收到的文件", self.open_received_files)
+        self.file_folder_button.pack(side="left", padx=(self.pixels(8), 0))
 
         actions = tk.Frame(card, bg=SURFACE)
         actions.pack(side="bottom", fill="x")
@@ -1703,6 +2194,15 @@ class ClassroomWindow:
             self.history = HistoryWindow(self, self.connection)
         self.history.show(message)
 
+    def open_received_files(self) -> None:
+        directory = APP_DIR / "received_files"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            os.startfile(directory)
+        except OSError as error:
+            LOGGER.info("无法打开收到的文件目录。%s", error)
+            self.set_status("无法打开收到的文件目录，请检查客户端所在目录的写入权限。")
+
     def auto_check_update(self) -> None:
         if not self.quitting:
             self.check_update()
@@ -1906,6 +2406,8 @@ class ClassroomWindow:
                     event, data = receiver.events.get_nowait()
                     if event == "status":
                         self.set_status(data)
+                    elif event == "file-progress":
+                        self.show_file_progress(data)
                     else:
                         self.show_notification(data, receiver, self.popup_settings)
             except queue.Empty:
@@ -1918,6 +2420,28 @@ class ClassroomWindow:
                 if self.root.state() != "normal" and self.tray.added and self.tray.hwnd:
                     post_message(self.tray.hwnd, self.tray.UPDATE_NOTICE, 0, 0)
         self.root.after(75, self.receive_events)
+
+    def show_file_progress(self, progress: FileProgress) -> None:
+        file = progress.file
+        if progress.state == "receiving":
+            self.active_files.add(file.id)
+        else:
+            self.active_files.discard(file.id)
+        if progress.state == "saved":
+            self.set_status(f"已收到文件「{file.name}」")
+        if file.id in self.dismissed_files:
+            if progress.state in {"saved", "failed"}:
+                self.dismissed_files.discard(file.id)
+            return
+        if file.id not in self.file_windows:
+            def dismiss(_event=None):
+                self.file_windows.pop(file.id).window.destroy()
+                if file.id in self.active_files:
+                    self.dismissed_files.add(file.id)
+
+            offset = 20 * (len(self.file_windows) % 4)
+            self.file_windows[file.id] = FileReceiptWindow(self, file, dismiss, offset)
+        self.file_windows[file.id].update(progress)
 
     def tray_bounds(self, bounds):
         _, _, width, height = bounds

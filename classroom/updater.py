@@ -23,8 +23,8 @@ from urllib.parse import SplitResult, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
-VERSION = "1.1.2"
-BUILD = 3
+VERSION = "1.1.3"
+BUILD = 7
 PUBLIC_KEY = "70563cf8049a4083a8de6ec1da6ca739cf543e86274b69452dd0ff3b15a250d5"
 SIGNING_CONTEXT = b"OfficeToClass/windows-x64/manifest/v1\0"
 ORIGIN = "https://qlzx.lol"

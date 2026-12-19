@@ -17,11 +17,21 @@ const confirmPassword = byId("confirm-password");
 const message = byId("message");
 const count = byId("count");
 const sendButton = byId("send-button");
+const fileInput = byId("file-input");
+const fileTransfer = byId("file-transfer");
+const fileName = byId("file-name");
+const sendFileButton = byId("send-file-button");
+const studentConfirmDialog = byId("student-confirm-dialog");
+const studentConfirmForm = byId("student-confirm-form");
+const studentMappingList = byId("student-mapping-list");
+const studentMessagePreview = byId("student-message-preview");
+const confirmStudentSend = byId("confirm-student-send");
 const adminPanel = byId("admin-panel");
 const repliesPanel = byId("replies-panel");
 const replyList = byId("reply-list");
 const refreshReplies = byId("refresh-replies");
 const moreReplies = byId("more-replies");
+const replyIndicator = byId("reply-indicator");
 const replyDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
 const editor = byId("teacher-editor");
 const teacherPassword = byId("teacher-password");
@@ -35,6 +45,7 @@ const reveals = new WeakMap();
 const visibilityAnimations = new WeakMap();
 
 const MAX_MESSAGE_LENGTH = 500;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
 let currentUser = null;
 let activePanel = loading;
 let returnFromPassword = sendPanel;
@@ -47,6 +58,16 @@ let loggingOut = false;
 let changingPassword = false;
 let nextReply = null;
 let replyLoad = null;
+let replyPoll = null;
+let replyCheck = null;
+let lastReadReply = 0;
+let studentRoster = null;
+let studentRosterLoad = null;
+let pendingStudentMessage = null;
+let fileChannelRenewal = null;
+let fileAttempt = null;
+let selectedFile = null;
+let uploadingFile = false;
 
 function status(id, text = "", tone = "") {
   const element = byId(id);
@@ -116,6 +137,55 @@ async function api(path, method = "GET", data) {
   }
 }
 
+async function apiBinary(path, method, body) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 120000);
+  try {
+    const response = await fetch("/api/" + path, {
+      method,
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: controller.signal,
+      headers: { "Content-Type": "application/octet-stream" },
+      body,
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      const error = new Error(payload?.error ?? "http_error");
+      error.status = response.status;
+      throw error;
+    }
+    return response.status === 204 ? null : await response.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function loadStudentRoster() {
+  if (studentRosterLoad) return studentRosterLoad;
+  const owner = currentUser;
+  const load = api("students").then(({ students }) => {
+    if (!Array.isArray(students)) throw new Error("student_roster_unavailable");
+    if (owner === currentUser) studentRoster = students;
+  }).catch((error) => {
+    if (studentRosterLoad === load) studentRosterLoad = null;
+    if (error.status === 401) showLogin("登录已失效，请重新登录。");
+    throw error;
+  });
+  studentRosterLoad = load;
+  return load;
+}
+
+async function renewFileChannel() {
+  if (!currentUser) return;
+  const owner = currentUser;
+  try {
+    await api("file-channel", "POST", {});
+  } catch (error) {
+    if (owner === currentUser && error.status === 401) showLogin("登录已失效，请重新登录。");
+  }
+}
+
 function normalizedMessage() {
   return message.value.replace(/\r\n?/g, "\n").trim();
 }
@@ -127,16 +197,19 @@ function validNewPassword(value) {
 
 function refreshComposer() {
   const length = Array.from(normalizedMessage()).length;
-  const accountBusy = savingTeacher || loggingOut || changingPassword;
+  const accountBusy = savingTeacher || loggingOut || changingPassword || uploadingFile;
   count.textContent = length + " / " + MAX_MESSAGE_LENGTH;
   count.dataset.tone = length > MAX_MESSAGE_LENGTH ? "error" : "";
   sendButton.disabled = sending || accountBusy || length === 0 || length > MAX_MESSAGE_LENGTH;
-  logoutButton.disabled = sending || accountBusy;
+  logoutButton.disabled = sending || uploadingFile || accountBusy;
   passwordButton.disabled = sending || accountBusy;
   byId("to-send").disabled = accountBusy;
   byId("to-admin").disabled = accountBusy;
   byId("to-replies").disabled = accountBusy;
   message.readOnly = sending || loggingOut;
+  sendFileButton.disabled = uploadingFile || accountBusy || !selectedFile
+    || selectedFile.size > MAX_FILE_BYTES;
+  fileInput.disabled = uploadingFile || accountBusy;
 }
 
 function clearDraft() {
@@ -147,6 +220,21 @@ function clearDraft() {
 }
 
 function showLogin(text = "", focus = false, tone = "error") {
+  clearInterval(fileChannelRenewal);
+  fileChannelRenewal = null;
+  currentUser = null;
+  studentRoster = null;
+  studentRosterLoad = null;
+  pendingStudentMessage = null;
+  if (studentConfirmDialog.open) studentConfirmDialog.close();
+  fileInput.value = "";
+  selectedFile = null;
+  fileName.textContent = "未选择文件";
+  fileAttempt = null;
+  clearInterval(replyPoll);
+  replyPoll = null;
+  replyCheck = null;
+  setReplyUnread(false);
   reveal(account, false);
   replyLoad = null;
   nextReply = null;
@@ -165,14 +253,33 @@ function showLogin(text = "", focus = false, tone = "error") {
 }
 
 function showAccount(teacher, focus = false) {
-  if (currentUser && currentUser.username !== teacher.username) clearDraft();
+  if (currentUser && currentUser.username !== teacher.username) {
+    clearDraft();
+    studentRoster = null;
+    studentRosterLoad = null;
+  }
   currentUser = teacher;
+  clearInterval(fileChannelRenewal);
+  fileChannelRenewal = null;
+  lastReadReply = 0;
+  try {
+    lastReadReply = Number(localStorage.getItem("replies-read:" + teacher.username)) || 0;
+  } catch { /* Keep read progress in memory when browser storage is unavailable. */ }
+  setReplyUnread(false);
   byId("account-name").textContent = teacher.displayName;
   reveal(account, true);
   byId("to-admin").hidden = teacher.role !== "super_admin";
   status("login-status");
   refreshComposer();
   selectPage(teacher.role === "super_admin" ? adminPanel : sendPanel, focus);
+  clearInterval(replyPoll);
+  replyCheck = null;
+  checkReplyUpdates();
+  replyPoll = setInterval(checkReplyUpdates, 10000);
+  if (teacher.role === "teacher") {
+    renewFileChannel();
+    fileChannelRenewal = setInterval(renewFileChannel, 5 * 60 * 1000);
+  }
 }
 
 function selectPage(panel, focus = true) {
@@ -258,6 +365,33 @@ byId("to-replies").addEventListener("click", () => selectPage(repliesPanel));
 refreshReplies.addEventListener("click", () => loadReplies());
 moreReplies.addEventListener("click", () => loadReplies(nextReply));
 
+function setReplyUnread(unread) {
+  replyIndicator.hidden = !unread;
+  byId("to-replies").setAttribute("aria-label", unread ? "教室回复（有新回复）" : "教室回复");
+}
+
+async function checkReplyUpdates() {
+  if (!currentUser || activePanel === loginPanel || document.hidden || replyCheck) return;
+  const owner = currentUser;
+  const check = {};
+  replyCheck = check;
+  try {
+    const { items } = await api("replies");
+    if (owner !== currentUser || replyCheck !== check) return;
+    setReplyUnread((items[0]?.id ?? 0) > lastReadReply);
+  } catch (error) {
+    if (owner === currentUser && replyCheck === check && error.status === 401) {
+      showLogin("登录已失效，请重新登录。");
+    }
+  } finally {
+    if (replyCheck === check) replyCheck = null;
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) checkReplyUpdates();
+});
+
 function replyRow(reply) {
   const row = document.createElement("li");
   row.className = "reply-row";
@@ -291,6 +425,13 @@ async function loadReplies(before = null) {
     const rows = items.map(replyRow);
     if (before === null) replyList.replaceChildren(...rows);
     else replyList.append(...rows);
+    if (before === null) {
+      lastReadReply = Math.max(lastReadReply, items[0]?.id ?? 0);
+      try {
+        localStorage.setItem("replies-read:" + owner.username, String(lastReadReply));
+      } catch { /* Keep read progress in memory when browser storage is unavailable. */ }
+      setReplyUnread(false);
+    }
     nextReply = nextBefore;
     moreReplies.hidden = nextReply === null;
     status("replies-status", replyList.childElementCount ? "" : "还没有教室回复。");
@@ -366,14 +507,114 @@ message.addEventListener("input", () => {
   refreshComposer();
 });
 
-byId("send-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const body = normalizedMessage();
-  if (sending || loggingOut || !body || Array.from(body).length > MAX_MESSAGE_LENGTH) return;
-  if (!attempt || attempt.body !== body) {
-    attempt = { body, requestId: crypto.randomUUID() };
+function studentCodes(body) {
+  return [...new Set([...body.matchAll(/-([a-z]{1,8})-/gi)].map((match) => match[1].toLowerCase()))];
+}
+
+function studentsFor(code) {
+  return studentRoster.filter((student) => student.initials.toLowerCase() === code);
+}
+
+function updateStudentConfirmation() {
+  if (!pendingStudentMessage) return;
+  const selected = new Map();
+  for (const row of studentMappingList.querySelectorAll("[data-student-code]")) {
+    const value = row.querySelector("select")?.value ?? row.dataset.studentName;
+    if (value) selected.set(row.dataset.studentCode, value);
+  }
+  const ready = pendingStudentMessage.codes.every((code) => selected.has(code));
+  studentMessagePreview.textContent = ready
+    ? pendingStudentMessage.body.replace(/-([a-z]{1,8})-/gi,
+      (token, code) => selected.get(code.toLowerCase()) ?? token)
+    : "请选择所有字母对应的学生。";
+  confirmStudentSend.disabled = !ready;
+}
+
+async function confirmStudentsAndSend(body) {
+  const codes = studentCodes(body);
+  if (!codes.length) {
+    await submitMessage(body);
+    return;
+  }
+  const owner = currentUser;
+  if (!owner) return;
+  try {
+    if (!studentRoster) await loadStudentRoster();
+  } catch {
+    status("send-status", "暂时无法读取 7 班名单，请稍后重试。", "error");
+    return;
+  }
+  if (owner !== currentUser || !studentRoster) return;
+
+  const studentsByCode = new Map(codes.map((code) => [code, studentsFor(code)]));
+  const unknown = codes.filter((code) => studentsByCode.get(code).length === 0);
+  if (unknown.length) {
+    status("send-status", `未找到简码 ${unknown.map((code) => `-${code}-`).join("、")}，请检查字母。`, "error");
+    return;
   }
 
+  pendingStudentMessage = { body, codes };
+  studentMappingList.replaceChildren();
+  for (const code of codes) {
+    const matches = studentsByCode.get(code);
+    const row = document.createElement("div");
+    row.className = "student-mapping-row";
+    row.dataset.studentCode = code;
+    const marker = document.createElement("span");
+    marker.className = "student-mapping-code";
+    marker.textContent = `-${code}-`;
+    row.append(marker);
+
+    if (matches.length === 1) {
+      row.dataset.studentName = matches[0].name;
+      const name = document.createElement("strong");
+      name.textContent = matches[0].name;
+      row.append(name);
+    } else {
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", `选择简码 -${code}- 对应的学生`);
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "选择学生";
+      select.append(placeholder);
+      for (const student of matches) {
+        const option = document.createElement("option");
+        option.value = student.name;
+        option.textContent = student.name;
+        select.append(option);
+      }
+      select.addEventListener("change", updateStudentConfirmation);
+      row.append(select);
+    }
+    studentMappingList.append(row);
+  }
+  updateStudentConfirmation();
+  studentConfirmDialog.showModal();
+}
+
+studentConfirmForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!pendingStudentMessage || confirmStudentSend.disabled) return;
+  const expanded = studentMessagePreview.textContent;
+  pendingStudentMessage = null;
+  studentConfirmDialog.close();
+  await submitMessage(expanded);
+});
+
+byId("cancel-student-confirm").addEventListener("click", () => {
+  pendingStudentMessage = null;
+  studentConfirmDialog.close();
+  message.focus();
+});
+
+async function submitMessage(body) {
+  if (sending || loggingOut || !body || Array.from(body).length > MAX_MESSAGE_LENGTH) {
+    if (Array.from(body).length > MAX_MESSAGE_LENGTH) {
+      status("send-status", "替换学生姓名后超过 500 字，请缩短内容。", "error");
+    }
+    return;
+  }
+  if (!attempt || attempt.body !== body) attempt = { body, requestId: crypto.randomUUID() };
   sending = true;
   sendButton.textContent = "正在提交…";
   status("send-status");
@@ -395,6 +636,194 @@ byId("send-form").addEventListener("submit", async (event) => {
   } finally {
     sending = false;
     sendButton.textContent = "发送通知";
+    refreshComposer();
+  }
+}
+
+byId("send-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const body = normalizedMessage();
+  if (sending || loggingOut || !body || Array.from(body).length > MAX_MESSAGE_LENGTH) return;
+  await confirmStudentsAndSend(body);
+});
+
+function chooseFile(file) {
+  selectedFile = file;
+  fileAttempt = null;
+  fileName.textContent = file ? file.name : "未选择文件";
+  if (file?.size > MAX_FILE_BYTES) {
+    status("file-status", "文件不能超过 20 MB。", "error");
+  } else {
+    status("file-status");
+  }
+  refreshComposer();
+}
+
+fileInput.addEventListener("change", () => chooseFile(fileInput.files?.[0] ?? null));
+
+for (const eventName of ["dragenter", "dragover"]) {
+  fileTransfer.addEventListener(eventName, (event) => {
+    if (!Array.from(event.dataTransfer?.types ?? []).includes("Files")) return;
+    event.preventDefault();
+    if (!uploadingFile && !fileInput.disabled) fileTransfer.classList.add("file-transfer--dragging");
+  });
+}
+
+fileTransfer.addEventListener("dragleave", (event) => {
+  if (!fileTransfer.contains(event.relatedTarget)) fileTransfer.classList.remove("file-transfer--dragging");
+});
+
+fileTransfer.addEventListener("drop", (event) => {
+  event.preventDefault();
+  fileTransfer.classList.remove("file-transfer--dragging");
+  if (uploadingFile || fileInput.disabled) return;
+  const files = Array.from(event.dataTransfer?.files ?? []);
+  if (files.length > 1) {
+    chooseFile(null);
+    status("file-status", "一次只能发送一个文件，请重新拖入单个文件。", "error");
+    return;
+  }
+  if (files.length === 1) {
+    chooseFile(files[0]);
+    sendFileButton.click();
+  }
+});
+
+function digestHex(bytes) {
+  return crypto.subtle.digest("SHA-256", bytes).then((digest) =>
+    Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(""));
+}
+
+async function uploadDirect(file, transfer) {
+  const metadata = { id: transfer.id, name: file.name, size: file.size, sha256: transfer.sha256 };
+  // The classroom receiver checks for new channels every five seconds.
+  let channel;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    channel = await api("file-channel/ticket", "POST", metadata);
+    if (channel) break;
+    if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 1750));
+  }
+  if (!channel) return false;
+
+  const options = {
+    mode: "cors",
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    targetAddressSpace: "local",
+  };
+  const probes = new AbortController();
+  const timeout = setTimeout(() => probes.abort(), 6500);
+  let endpoint;
+  try {
+    endpoint = await Promise.any(channel.addresses.map(async (address) => {
+      const endpoint = `http://${address}:${channel.port}`;
+      const response = await fetch(endpoint + "/probe?" + new URLSearchParams({ nonce: channel.nonce }),
+        { ...options, signal: probes.signal });
+      if (!response.ok || (await response.json()).proof !== channel.proof) {
+        throw new Error("receiver_not_verified");
+      }
+      return endpoint;
+    }));
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+    probes.abort();
+  }
+
+  const upload = new AbortController();
+  const uploadTimeout = setTimeout(() => upload.abort(), 120000);
+  try {
+    const response = await fetch(endpoint + "/upload", {
+      ...options,
+      method: "POST",
+      signal: upload.signal,
+      headers: {
+        Authorization: "OTC " + channel.ticket,
+        "Content-Type": "application/octet-stream",
+      },
+      body: file,
+    });
+    return response.ok && (await response.json()).ok === true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(uploadTimeout);
+  }
+}
+
+async function uploadViaWorker(file, transfer) {
+  const setup = await api("files", "POST", {
+    id: transfer.id,
+    name: file.name,
+    size: file.size,
+    mimeType: file.type || "application/octet-stream",
+    sha256: transfer.sha256,
+  });
+  if (!setup.ready) {
+    for (let index = 0; index < setup.chunkCount; index++) {
+      const start = index * setup.chunkSize;
+      await apiBinary(`files/chunk?id=${transfer.id}&index=${index}`, "PUT",
+        file.slice(start, Math.min(file.size, start + setup.chunkSize)));
+    }
+    await api("files/complete", "POST", { id: transfer.id });
+  }
+}
+
+sendFileButton.addEventListener("click", async () => {
+  const file = selectedFile;
+  if (!file || uploadingFile || !currentUser) return;
+  if (file.size > MAX_FILE_BYTES) {
+    status("file-status", "文件不能超过 20 MB。", "error");
+    return;
+  }
+
+  uploadingFile = true;
+  refreshComposer();
+  sendFileButton.textContent = "正在发送…";
+  status("file-status", "正在准备文件…");
+  const owner = currentUser;
+  try {
+    if (!fileAttempt || fileAttempt.file !== file) {
+      fileAttempt = {
+        file,
+        id: crypto.randomUUID(),
+        sha256: await digestHex(await file.arrayBuffer()),
+      };
+    }
+    if (owner !== currentUser) return;
+    await renewFileChannel();
+    if (owner !== currentUser) return;
+    status("file-status", "正在尝试连接教室电脑…");
+    const direct = await uploadDirect(file, fileAttempt).catch((error) => {
+      if (error.status === 401 || error.status === 400) throw error;
+      return false;
+    });
+    if (direct) {
+      status("file-status", "已通过内网发送到教室电脑。", "success");
+    } else {
+      status("file-status", "正在通过云端中转上传…");
+      await uploadViaWorker(file, fileAttempt);
+      status("file-status", "已进入教室端接收队列，电脑联网后会自动保存。", "success");
+    }
+    fileInput.value = "";
+    selectedFile = null;
+    fileName.textContent = "未选择文件";
+    fileAttempt = null;
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin("登录已失效，请重新登录。");
+    } else if (error.message === "file_queue_full") {
+      status("file-status", "教室端还有 10 个待接收文件，请稍后再发送。", "error");
+    } else if (error.message === "invalid_file") {
+      status("file-status", "文件名或文件大小不受支持。", "error");
+    } else {
+      status("file-status", "文件传输暂未完成，可以重新点击发送文件。", "error");
+    }
+  } finally {
+    uploadingFile = false;
+    sendFileButton.textContent = "发送文件";
     refreshComposer();
   }
 });

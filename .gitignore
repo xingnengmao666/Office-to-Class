@@ -7,6 +7,7 @@ __pycache__/
 /classroom/config.json.tmp
 /classroom/update-source.json
 /classroom/update-source.json.tmp
+/classroom/received_files/
 /dist/
 /worker/wrangler.jsonc
 /worker/teacher-*.sql

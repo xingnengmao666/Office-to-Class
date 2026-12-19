@@ -19,7 +19,9 @@
       <div id="account" class="account" hidden>
         <nav id="workspace-nav" aria-label="工作区">
           <button id="to-send" class="nav-button" type="button">发送通知</button>
-          <button id="to-replies" class="nav-button" type="button">教室回复</button>
+          <button id="to-replies" class="nav-button" type="button">
+            教室回复<span id="reply-indicator" class="reply-indicator" hidden aria-hidden="true"></span>
+          </button>
           <button id="to-admin" class="nav-button" type="button" hidden>教师管理</button>
         </nav>
         <span id="account-name"></span>
@@ -63,12 +65,27 @@
           </div>
           <textarea id="message" name="message" rows="7" aria-describedby="count"
             placeholder="输入要在教室屏幕上显示的文字…" required></textarea>
+          <p class="field-hint">输入 -姓名首字母- 可匹配 7 班同学，发送前会先确认姓名。</p>
         </div>
         <div class="actions">
           <p id="send-status" class="status" role="status" aria-atomic="true"></p>
           <button id="send-button" class="primary" type="submit" disabled>发送通知</button>
         </div>
       </form>
+      <section id="file-transfer" class="file-transfer" aria-labelledby="file-heading">
+        <div>
+          <h2 id="file-heading">发送文件到教室电脑</h2>
+          <p class="field-hint">拖入后立即发送，或点击选择文件。单个文件最多 20 MB。</p>
+        </div>
+        <label class="file-picker" for="file-input">选择文件</label>
+        <input id="file-input" type="file" aria-label="选择一个要发送的文件">
+        <span id="file-name" class="file-name">未选择文件</span>
+        <p id="file-hint" class="field-hint file-hint">接收后保存在教室端的“收到的文件”文件夹。</p>
+        <div class="actions">
+          <p id="file-status" class="status" role="status" aria-atomic="true"></p>
+          <button id="send-file-button" class="primary" type="button" disabled>发送文件</button>
+        </div>
+      </section>
     </section>
 
     <section id="replies-panel" class="card replies-card" aria-labelledby="replies-heading" hidden>
@@ -164,5 +181,20 @@
       <ul id="teacher-list" class="teacher-list" aria-label="教师账号"></ul>
     </section>
   </main>
+  <dialog id="student-confirm-dialog" class="student-dialog" aria-labelledby="student-confirm-heading">
+    <form id="student-confirm-form" class="form">
+      <h2 id="student-confirm-heading">确认学生姓名</h2>
+      <p class="description">请核对字母对应的姓名，再发送通知。</p>
+      <div id="student-mapping-list" class="student-mapping-list"></div>
+      <div class="field">
+        <label for="student-message-preview">发送内容</label>
+        <pre id="student-message-preview" class="student-message-preview"></pre>
+      </div>
+      <div class="editor-actions">
+        <button id="cancel-student-confirm" class="secondary" type="button">返回修改</button>
+        <button id="confirm-student-send" class="primary" type="submit">确认并发送</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>
